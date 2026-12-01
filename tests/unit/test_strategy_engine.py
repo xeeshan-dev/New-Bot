@@ -386,3 +386,82 @@ class TestLookaheadAndReproducibility:
         assert r_base.signals[3].action == r_mut.signals[3].action
         assert r_base.signals[3].price == r_mut.signals[3].price
 
+    def test_mixed_and_or_in_rule_group_rejected(self) -> None:
+        r1 = _approved_rule(
+            "entry.a",
+            "entry",
+            "Breakout",
+            conditions=[
+                RuleCondition(
+                    condition_text="lb", parameter_name="lookback_period", parameter_value="2"
+                )
+            ],
+        ).model_copy(update={"condition_group": "g1", "group_operator": "AND"})
+        r2 = _approved_rule(
+            "entry.b",
+            "entry",
+            "RSI below 30",
+            conditions=[
+                RuleCondition(
+                    condition_text="rp", parameter_name="rsi_period", parameter_value="3"
+                ),
+                RuleCondition(
+                    condition_text="rt", parameter_name="rsi_threshold", parameter_value="30"
+                ),
+            ],
+        ).model_copy(update={"condition_group": "g1", "group_operator": "OR"})
+        series = _make_series([100.0, 101.0, 105.0])
+        with pytest.raises(StrategyEngineError, match="Conflicting group_operator"):
+            DeterministicStrategyEngine().evaluate(
+                rules=[r1, r2], market_data=series, config=_config()
+            )
+
+    def test_run_id_and_signal_id_sensitivity_and_exchange_validation(self) -> None:
+        rule = _approved_rule(
+            "entry.brk.meta",
+            "entry",
+            "Breakout",
+            conditions=[
+                RuleCondition(
+                    condition_text="lb", parameter_name="lookback_period", parameter_value="2"
+                )
+            ],
+        )
+        s1 = _make_series([100.0, 101.0, 105.0])
+        s_other_asset = s1.model_copy(update={"asset": "ETHUSDT"})
+        s_other_tf = s1.model_copy(update={"timeframe": "4h"})
+        s_other_ex = s1.model_copy(update={"exchange": "bybit"})
+        s_diff_price = _make_series([100.0, 101.0, 106.0])
+
+        eng = DeterministicStrategyEngine()
+        r_base = eng.evaluate(rules=[rule], market_data=s1, config=_config())
+        r_asset = eng.evaluate(
+            rules=[rule],
+            market_data=s_other_asset,
+            config=_config().model_copy(update={"asset": "ETHUSDT"}),
+        )
+        r_tf = eng.evaluate(
+            rules=[rule],
+            market_data=s_other_tf,
+            config=_config().model_copy(update={"timeframe": "4h"}),
+        )
+        r_ex = eng.evaluate(
+            rules=[rule],
+            market_data=s_other_ex,
+            config=_config().model_copy(update={"exchange": "bybit"}),
+        )
+        r_price = eng.evaluate(rules=[rule], market_data=s_diff_price, config=_config())
+
+        assert len({r_base.run_id, r_asset.run_id, r_tf.run_id, r_ex.run_id}) == 4
+        # Signal ID changes when market price changes on the triggered bar
+        assert r_base.signals[2].signal_id != r_price.signals[2].signal_id
+
+        # Mismatched exchange rejected
+        with pytest.raises(StrategyEngineError, match="exchange"):
+            eng.evaluate(
+                rules=[rule],
+                market_data=s_other_ex,
+                config=_config().model_copy(update={"exchange": "binance"}),
+            )
+
+

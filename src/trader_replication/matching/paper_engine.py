@@ -8,10 +8,12 @@ API client, no credentials, no real orders.
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
+from trader_replication.market_data import detect_market_data_gaps
 from trader_replication.schemas.matching import (
     PaperEvent,
     PaperOrder,
@@ -82,6 +84,24 @@ class PaperTradingEngine:
         return notional / entry_price if entry_price > 0.0 else 0.0
 
     @staticmethod
+    def compute_config_fingerprint(config: PaperTradingConfig) -> str:
+        """Compute canonical SHA-256 fingerprint of execution-affecting settings."""
+        payload = {
+            "initial_capital": config.initial_capital,
+            "fee_bps": config.fee_bps,
+            "slippage_bps": config.slippage_bps,
+            "spread_bps": config.spread_bps,
+            "funding_rate_bps": config.funding_rate_bps,
+            "funding_interval_hours": config.funding_interval_hours,
+            "market_type": config.market_type,
+            "sizing": config.sizing.model_dump(mode="json"),
+            "partial_exit_fraction": config.partial_exit_fraction,
+            "allow_duplicate_signals": config.allow_duplicate_signals,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @staticmethod
     def save_state(state: PaperSessionState, path: Path) -> Path:
         """Persist a PaperSessionState checkpoint to JSON."""
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -128,6 +148,13 @@ class PaperTradingEngine:
                     f"Signal asset mismatch at index {idx}: "
                     f"'{s.asset}' != '{market_data.asset}'."
                 )
+            if s.timeframe != "unknown" and s.timeframe != market_data.timeframe:
+                raise PaperTradingError(
+                    f"Signal timeframe mismatch at index {idx}: "
+                    f"'{s.timeframe}' != '{market_data.timeframe}'."
+                )
+
+        current_fingerprint = self.compute_config_fingerprint(config)
 
         if resume_state is not None:
             if resume_state.session_id != config.session_id:
@@ -150,18 +177,15 @@ class PaperTradingEngine:
                     f"Resume state strategy_version '{resume_state.strategy_version}' "
                     f"does not match config '{config.strategy_version}'."
                 )
-            if resume_state.market_type != config.market_type:
+            if resume_state.config_fingerprint is None:
                 raise PaperTradingError(
-                    f"Resume state market_type '{resume_state.market_type}' "
-                    f"does not match config '{config.market_type}'."
+                    "Legacy PaperSessionState is missing config_fingerprint; "
+                    "cannot safely verify execution configuration compatibility."
                 )
-            if resume_state.sizing != config.sizing:
+            if resume_state.config_fingerprint != current_fingerprint:
                 raise PaperTradingError(
-                    "Resume state sizing does not match current PaperTradingConfig."
-                )
-            if resume_state.partial_exit_fraction != config.partial_exit_fraction:
-                raise PaperTradingError(
-                    "Resume state partial_exit_fraction does not match config."
+                    "PaperTradingConfig execution fingerprint does not match "
+                    "persisted session state."
                 )
             cash = resume_state.cash
             peak_equity = resume_state.peak_equity
@@ -294,198 +318,177 @@ class PaperTradingEngine:
                 rule_versions=active.rule_versions,
             )
 
-        expected_step: float | None = None
-        if len(candles) >= 2:
-            expected_step = (
-                candles[1].timestamp - candles[0].timestamp
-            ).total_seconds()
+        gap_warnings = detect_market_data_gaps(candles, market_data.timeframe)
+        for gw in gap_warnings:
+            if gw not in warnings:
+                warnings.append(gw)
+                events.append(PaperEvent(
+                    event_kind="data_gap",
+                    timestamp=candles[0].timestamp,
+                    description=gw,
+                ))
+
+        def _execute_signal_at_open(
+            psig: StrategySignal,
+            candle: MarketCandle,
+        ) -> None:
+            nonlocal pos, cash, order_seq, filled_count, rejected_count
+            if psig.action == "exit" and pos is not None:
+                frac = config.partial_exit_fraction
+                is_partial = frac is not None and pos.quantity > 0.0
+                close_qty = (
+                    pos.quantity * frac
+                    if (frac is not None and is_partial)
+                    else pos.quantity
+                )
+                reason = "partial_exit" if is_partial else "signal_exit"
+                order_seq += 1
+                oid = _det_id(
+                    "pord",
+                    f"{config.session_id}:ord:{order_seq}",
+                )
+                fill_p = _apply_costs(
+                    candle.open, is_buy=(pos.side == "short"),
+                )
+                orders.append(PaperOrder(
+                    order_id=oid,
+                    signal_id=psig.signal_id,
+                    side=pos.side,
+                    action="exit",
+                    submitted_at=psig.timestamp,
+                    filled_at=candle.timestamp,
+                    fill_price=fill_p,
+                    quantity=close_qty,
+                    status="filled",
+                ))
+                rec = _close_position(
+                    pos,
+                    exit_price_raw=candle.open,
+                    exit_ts=candle.timestamp,
+                    reason=reason,
+                    close_qty=close_qty,
+                )
+                trades.append(rec)
+                filled_count += 1
+                events.append(PaperEvent(
+                    event_kind="partial_exit" if is_partial else "order_filled",
+                    timestamp=candle.timestamp,
+                    description=f"{reason} filled at {candle.open:.6f}",
+                ))
+                if pos.quantity <= 1e-12:
+                    pos = None
+
+            elif psig.action in {"enter_long", "enter_short"} and pos is None:
+                is_long = psig.action == "enter_long"
+                side: Literal["long", "short"] = "long" if is_long else "short"
+                fill_p = _apply_costs(candle.open, is_buy=is_long)
+                qty = self._compute_quantity(
+                    config, cash, fill_p, psig.stop_loss_price, side=side
+                )
+                if qty <= 0:
+                    order_seq += 1
+                    oid = _det_id("pord", f"{config.session_id}:ord:{order_seq}")
+                    orders.append(PaperOrder(
+                        order_id=oid,
+                        signal_id=psig.signal_id,
+                        side=side,
+                        action=psig.action,
+                        submitted_at=psig.timestamp,
+                        status="rejected",
+                        rejection_reason="Insufficient capital for order.",
+                    ))
+                    rejected_count += 1
+                    events.append(PaperEvent(
+                        event_kind="order_rejected",
+                        timestamp=candle.timestamp,
+                        description="Insufficient capital.",
+                    ))
+                else:
+                    entry_fee = fill_p * qty * fee_rate
+                    cash -= entry_fee
+                    order_seq += 1
+                    oid = _det_id("pord", f"{config.session_id}:ord:{order_seq}")
+                    orders.append(PaperOrder(
+                        order_id=oid,
+                        signal_id=psig.signal_id,
+                        side=side,
+                        action=psig.action,
+                        submitted_at=psig.timestamp,
+                        filled_at=candle.timestamp,
+                        fill_price=fill_p,
+                        quantity=qty,
+                        status="filled",
+                        fees=entry_fee,
+                        slippage_cost=abs(fill_p - candle.open) * qty,
+                    ))
+                    filled_count += 1
+                    pos = PaperPosition(
+                        position_id=_det_id(
+                            "ppos",
+                            f"{config.session_id}:pos:{trade_seq + 1}",
+                        ),
+                        side=side,
+                        raw_entry_price=candle.open,
+                        entry_price=fill_p,
+                        entry_fee=entry_fee,
+                        quantity=qty,
+                        initial_quantity=qty,
+                        stop_loss=psig.stop_loss_price,
+                        take_profit=psig.take_profit_price,
+                        opened_at=candle.timestamp,
+                        triggered_rule_ids=psig.triggered_by_rule_ids,
+                        rule_versions=psig.rule_versions,
+                    )
+                    events.append(PaperEvent(
+                        event_kind="position_opened",
+                        timestamp=candle.timestamp,
+                        description=f"{side} position opened at {fill_p:.6f}",
+                    ))
+            elif psig.action in {"enter_long", "enter_short"} and pos is not None:
+                order_seq += 1
+                oid = _det_id("pord", f"{config.session_id}:ord:{order_seq}")
+                orders.append(PaperOrder(
+                    order_id=oid,
+                    signal_id=psig.signal_id,
+                    side="long" if psig.action == "enter_long" else "short",
+                    action=psig.action,
+                    submitted_at=psig.timestamp,
+                    status="rejected",
+                    rejection_reason="Position already open.",
+                ))
+                rejected_count += 1
 
         for idx, candle in enumerate(candles):
             if last_ts is not None and candle.timestamp <= last_ts:
                 continue
 
-            if idx > 0 and expected_step and expected_step > 0:
-                gap = (
-                    candle.timestamp - candles[idx - 1].timestamp
-                ).total_seconds()
-                if gap > expected_step * 2.5:
-                    msg = (
-                        f"Market data gap detected before "
-                        f"{candle.timestamp.isoformat()}: "
-                        f"{gap:.0f}s (expected ~{expected_step:.0f}s)."
-                    )
-                    warnings.append(msg)
-                    events.append(PaperEvent(
-                        event_kind="data_gap",
-                        timestamp=candle.timestamp,
-                        description=msg,
-                    ))
-
             sig = signals[idx]
 
-            # 1. Execute pending signal at this candle open
+            # 1a. Execute pending signal from previous candle's close at this candle open
             if pending_signal is not None:
-                psig = pending_signal
+                _execute_signal_at_open(pending_signal, candle)
                 pending_signal = None
 
-                if psig.action == "exit" and pos is not None:
-                    frac = config.partial_exit_fraction
-                    is_partial = frac is not None and pos.quantity > 0.0
-                    close_qty = (
-                        pos.quantity * frac
-                        if (frac is not None and is_partial)
-                        else pos.quantity
-                    )
-                    reason = "partial_exit" if is_partial else "signal_exit"
-                    order_seq += 1
-                    oid = _det_id(
-                        "pord",
-                        f"{config.session_id}:ord:{order_seq}",
-                    )
-                    fill_p = _apply_costs(
-                        candle.open, is_buy=(pos.side == "short"),
-                    )
-                    orders.append(PaperOrder(
-                        order_id=oid,
-                        signal_id=psig.signal_id,
-                        side=pos.side,
-                        action="exit",
-                        submitted_at=psig.timestamp,
-                        filled_at=candle.timestamp,
-                        fill_price=fill_p,
-                        quantity=close_qty,
-                        status="filled",
-                    ))
-                    rec = _close_position(
-                        pos,
-                        exit_price_raw=candle.open,
-                        exit_ts=candle.timestamp,
-                        reason=reason,
-                        close_qty=close_qty,
-                    )
-                    trades.append(rec)
-                    filled_count += 1
-                    events.append(PaperEvent(
-                        event_kind="partial_exit" if is_partial else "order_filled",
-                        timestamp=candle.timestamp,
-                        description=(
-                            f"{reason} filled at {candle.open:.6f}"
-                        ),
-                    ))
-                    if pos.quantity <= 1e-12:
-                        pos = None
-
-                elif psig.action in {
-                    "enter_long", "enter_short",
-                } and pos is None:
-                    is_long = psig.action == "enter_long"
-                    side: Literal["long", "short"] = (
-                        "long" if is_long else "short"
-                    )
-                    fill_p = _apply_costs(
-                        candle.open, is_buy=is_long,
-                    )
-                    qty = self._compute_quantity(
-                        config, cash, fill_p, psig.stop_loss_price, side=side
-                    )
-                    if qty <= 0:
-                        order_seq += 1
-                        oid = _det_id(
-                            "pord",
-                            f"{config.session_id}:ord:{order_seq}",
-                        )
-                        orders.append(PaperOrder(
-                            order_id=oid,
-                            signal_id=psig.signal_id,
-                            side=side,
-                            action=psig.action,
-                            submitted_at=psig.timestamp,
-                            status="rejected",
-                            rejection_reason=(
-                                "Insufficient capital for order."
-                            ),
-                        ))
-                        rejected_count += 1
-                        events.append(PaperEvent(
-                            event_kind="order_rejected",
-                            timestamp=candle.timestamp,
-                            description="Insufficient capital.",
-                        ))
-                    else:
-                        entry_fee = fill_p * qty * fee_rate
-                        cash -= entry_fee
-                        order_seq += 1
-                        oid = _det_id(
-                            "pord",
-                            f"{config.session_id}:ord:{order_seq}",
-                        )
-                        orders.append(PaperOrder(
-                            order_id=oid,
-                            signal_id=psig.signal_id,
-                            side=side,
-                            action=psig.action,
-                            submitted_at=psig.timestamp,
-                            filled_at=candle.timestamp,
-                            fill_price=fill_p,
-                            quantity=qty,
-                            status="filled",
-                            fees=entry_fee,
-                            slippage_cost=(
-                                abs(fill_p - candle.open) * qty
-                            ),
-                        ))
-                        filled_count += 1
-                        pos = PaperPosition(
-                            position_id=_det_id(
-                                "ppos",
-                                f"{config.session_id}:pos:{trade_seq + 1}",
-                            ),
-                            side=side,
-                            raw_entry_price=candle.open,
-                            entry_price=fill_p,
-                            entry_fee=entry_fee,
-                            quantity=qty,
-                            initial_quantity=qty,
-                            stop_loss=psig.stop_loss_price,
-                            take_profit=psig.take_profit_price,
-                            opened_at=candle.timestamp,
-                            triggered_rule_ids=(
-                                psig.triggered_by_rule_ids
-                            ),
-                            rule_versions=psig.rule_versions,
-                        )
-                        events.append(PaperEvent(
-                            event_kind="position_opened",
-                            timestamp=candle.timestamp,
-                            description=(
-                                f"{side} position opened "
-                                f"at {fill_p:.6f}"
-                            ),
-                        ))
-                elif psig.action in {
-                    "enter_long", "enter_short",
-                } and pos is not None:
-                    order_seq += 1
-                    oid = _det_id(
-                        "pord",
-                        f"{config.session_id}:ord:{order_seq}",
-                    )
-                    orders.append(PaperOrder(
-                        order_id=oid,
-                        signal_id=psig.signal_id,
-                        side=(
-                            "long"
-                            if psig.action == "enter_long"
-                            else "short"
-                        ),
-                        action=psig.action,
-                        submitted_at=psig.timestamp,
-                        status="rejected",
-                        rejection_reason=(
-                            "Position already open."
-                        ),
-                    ))
-                    rejected_count += 1
+            # 1b. Execute candle_open signals immediately at current candle's open
+            if (
+                sig.signal_timing == "candle_open"
+                and sig.action in {"enter_long", "enter_short", "exit"}
+            ):
+                total_signals += 1
+                events.append(PaperEvent(
+                    event_kind="signal_received",
+                    timestamp=sig.timestamp,
+                    description=f"Signal: {sig.action} id={sig.signal_id}",
+                ))
+                if (
+                    sig.signal_id in seen_signal_ids
+                    and not config.allow_duplicate_signals
+                ):
+                    duplicate_count += 1
+                    discrepancies.append(f"Duplicate signal skipped: {sig.signal_id}")
+                else:
+                    seen_signal_ids.add(sig.signal_id)
+                    _execute_signal_at_open(sig, candle)
 
             # 2. Check SL/TP for open position
             if pos is not None:
@@ -547,10 +550,11 @@ class PaperTradingEngine:
                     ))
                     pos = None
 
-            # 3. Process current signal for next candle
-            if sig.action in {
-                "enter_long", "enter_short", "exit",
-            }:
+            # 3. Process candle_close signals for next candle
+            if (
+                sig.signal_timing != "candle_open"
+                and sig.action in {"enter_long", "enter_short", "exit"}
+            ):
                 total_signals += 1
                 events.append(PaperEvent(
                     event_kind="signal_received",
@@ -697,6 +701,7 @@ class PaperTradingEngine:
                 asset=market_data.asset,
                 timeframe=market_data.timeframe,
                 strategy_version=config.strategy_version,
+                config_fingerprint=current_fingerprint,
                 market_type=config.market_type,
                 sizing=config.sizing,
                 partial_exit_fraction=config.partial_exit_fraction,

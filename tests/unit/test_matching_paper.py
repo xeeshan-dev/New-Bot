@@ -739,3 +739,185 @@ def test_paper_trading_pending_signal_across_resume_and_open_costs(tmp_path: Pat
     )
 
 
+def test_candle_open_executes_at_current_open_vs_candle_close_at_next_open() -> None:
+    series = _make_series([100.0, 110.0, 120.0])
+    open_signals = [
+        StrategySignal(
+            signal_id="s_open_0",
+            timestamp=series.candles[0].timestamp,
+            asset="BTCUSDT",
+            timeframe="15m",
+            action="hold",
+            signal_timing="candle_open",
+        ),
+        StrategySignal(
+            signal_id="s_open_1",
+            timestamp=series.candles[1].timestamp,
+            asset="BTCUSDT",
+            timeframe="15m",
+            action="enter_long",
+            signal_timing="candle_open",
+            price=110.0,
+        ),
+        StrategySignal(
+            signal_id="s_open_2",
+            timestamp=series.candles[2].timestamp,
+            asset="BTCUSDT",
+            timeframe="15m",
+            action="exit",
+            signal_timing="candle_open",
+            price=120.0,
+        ),
+    ]
+    close_signals = [
+        s.model_copy(update={"signal_timing": "candle_close"}) for s in open_signals
+    ]
+
+    bt_open = BacktestEngine().run(
+        strategy_result=StrategyRunResult(
+            run_id="r_open",
+            strategy_id="s",
+            strategy_version="0.1.0",
+            asset="BTCUSDT",
+            timeframe="15m",
+            exchange="configurable",
+            candle_count=3,
+            signals=open_signals,
+        ),
+        market_data=series,
+        config=BacktestRunConfig(backtest_id="bt_open", initial_capital=10000.0),
+    )
+    pt_open = PaperTradingEngine().run(
+        signals=open_signals,
+        market_data=series,
+        config=PaperTradingConfig(session_id="pt_open", initial_capital=10000.0),
+    )
+
+    # candle_open at idx 1 executes at candle[1] open (110), exit at candle[2] open (120)
+    assert len(bt_open.trades) == 1
+    assert len(pt_open.trades) == 1
+    assert bt_open.trades[0].entry_timestamp == series.candles[1].timestamp
+    assert bt_open.trades[0].exit_timestamp == series.candles[2].timestamp
+    assert pt_open.trades[0].entry_timestamp == series.candles[1].timestamp
+    assert pt_open.trades[0].exit_timestamp == series.candles[2].timestamp
+
+    # candle_close at idx 1 executes at candle[2] open (120), exit at idx 2 not filled
+    bt_close = BacktestEngine().run(
+        strategy_result=StrategyRunResult(
+            run_id="r_close",
+            strategy_id="s",
+            strategy_version="0.1.0",
+            asset="BTCUSDT",
+            timeframe="15m",
+            exchange="configurable",
+            candle_count=3,
+            signals=close_signals,
+        ),
+        market_data=series,
+        config=BacktestRunConfig(backtest_id="bt_close", initial_capital=10000.0),
+    )
+    assert bt_close.trades[0].entry_timestamp == series.candles[2].timestamp
+    assert bt_close.trades[0].is_open is True
+
+
+def test_paper_resume_rejects_incompatible_execution_configs(tmp_path: Path) -> None:
+    series = _make_series([100.0, 105.0])
+    sigs = [
+        _make_signal("s0", ts_sec=0.0, action="hold"),
+        _make_signal("s1", ts_sec=900.0, action="hold"),
+    ]
+    base_cfg = PaperTradingConfig(session_id="pt_fp", initial_capital=10000.0, fee_bps=10.0)
+    ckpt = tmp_path / "fp_state.json"
+    PaperTradingEngine().run(
+        signals=sigs, market_data=series, config=base_cfg, checkpoint_path=ckpt
+    )
+    state = PaperTradingEngine.load_state(ckpt)
+
+    # Identical config succeeds
+    PaperTradingEngine().run(
+        signals=sigs, market_data=series, config=base_cfg, resume_state=state
+    )
+
+    # Changing fee, slippage, initial_capital, funding, or duplicate policy must fail
+    for bad_cfg in [
+        base_cfg.model_copy(update={"fee_bps": 20.0}),
+        base_cfg.model_copy(update={"slippage_bps": 15.0}),
+        base_cfg.model_copy(update={"initial_capital": 20000.0}),
+        base_cfg.model_copy(update={"funding_rate_bps": 5.0}),
+        base_cfg.model_copy(update={"allow_duplicate_signals": True}),
+    ]:
+        with pytest.raises(PaperTradingError, match="fingerprint"):
+            PaperTradingEngine().run(
+                signals=sigs, market_data=series, config=bad_cfg, resume_state=state
+            )
+
+    # Legacy state without config_fingerprint must be rejected
+    legacy_state = state.model_copy(update={"config_fingerprint": None})
+    with pytest.raises(PaperTradingError, match="missing config_fingerprint"):
+        PaperTradingEngine().run(
+            signals=sigs, market_data=series, config=base_cfg, resume_state=legacy_state
+        )
+
+
+def test_paper_trading_rejects_mismatched_signal_timeframe() -> None:
+    series = _make_series([100.0, 105.0])
+    bad_sigs = [
+        _make_signal("s0", ts_sec=0.0, action="hold").model_copy(update={"timeframe": "1h"}),
+        _make_signal("s1", ts_sec=900.0, action="hold"),
+    ]
+    with pytest.raises(PaperTradingError, match="Signal timeframe mismatch"):
+        PaperTradingEngine().run(
+            signals=bad_sigs,
+            market_data=series,
+            config=PaperTradingConfig(session_id="pt_tf"),
+        )
+
+
+def test_matching_report_id_content_sensitivity() -> None:
+    e1 = _make_event("e1", ts_sec=1000.0, price=100.0)
+    s1 = _make_signal("s1", ts_sec=1000.0, price=100.0)
+    cfg = MatchingConfig(
+        matching_id="m_fp",
+        strategy_version="0.1.0",
+        video_start_market_timestamp=_ANCHOR,
+    )
+    svc = TradeMatchingService()
+    r1 = svc.match(reference_events=[e1], strategy_signals=[s1], config=cfg)
+    r1_dup = svc.match(reference_events=[e1], strategy_signals=[s1], config=cfg)
+    assert r1.report_id == r1_dup.report_id
+
+    r_diff_ev = svc.match(
+        reference_events=[e1.model_copy(update={"price": 101.0})],
+        strategy_signals=[s1],
+        config=cfg,
+    )
+    r_diff_sig = svc.match(
+        reference_events=[e1],
+        strategy_signals=[s1.model_copy(update={"price": 101.0})],
+        config=cfg,
+    )
+    r_diff_cfg = svc.match(
+        reference_events=[e1],
+        strategy_signals=[s1],
+        config=cfg.model_copy(
+            update={"tolerances": MatchingTolerances(timestamp_tolerance_seconds=60.0)}
+        ),
+    )
+    r_diff_anchor = svc.match(
+        reference_events=[e1],
+        strategy_signals=[s1],
+        config=cfg.model_copy(
+            update={"video_start_market_timestamp": _ANCHOR + timedelta(seconds=60)}
+        ),
+    )
+    ids = {
+        r1.report_id,
+        r_diff_ev.report_id,
+        r_diff_sig.report_id,
+        r_diff_cfg.report_id,
+        r_diff_anchor.report_id,
+    }
+    assert len(ids) == 5
+
+
+

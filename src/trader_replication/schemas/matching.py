@@ -311,6 +311,7 @@ class PaperSessionState(BaseModel):
     asset: str
     timeframe: str
     strategy_version: str = "unknown"
+    config_fingerprint: str | None = None
     market_type: Literal["spot", "perpetual_futures", "unknown"] = "unknown"
     sizing: PositionSizingConfig = Field(default_factory=PositionSizingConfig)
     partial_exit_fraction: float | None = None

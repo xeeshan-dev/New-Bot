@@ -333,6 +333,7 @@ class TestRuleReviewService:
             decision="approved",
             reviewer="analyst1",
             rationale="Verified from video",
+            valid_evidence_ids={ev.evidence_id for ev in rule.evidence_items},
         )
         assert record.rule.review_status == "approved"
         assert record.rule.reviewer == "analyst1"
@@ -346,6 +347,7 @@ class TestRuleReviewService:
             decision="corrected",
             reviewer="analyst1",
             corrections={"rule_text": "Enter only on clean breakout above resistance"},
+            valid_evidence_ids={ev.evidence_id for ev in rule.evidence_items},
         )
         assert record.rule.review_status == "corrected"
         assert "clean breakout" in record.rule.rule_text
@@ -503,7 +505,7 @@ class TestRuleReviewService:
                 reviewer="a1",
             ),
         )
-        with pytest.raises(RuleReviewError, match="without creating a new version"):
+        with pytest.raises(RuleReviewError, match="immutable"):
             RuleReviewService.upsert_reviewed_record(kb, rec2_same)
 
         # Bumping the version preserves history automatically
@@ -523,6 +525,48 @@ class TestRuleReviewService:
         assert len(kb.reviewed_rules) == 1
         assert kb.reviewed_rules[0].rule.rule_text == "Updated"
         assert len(kb.rule_versions) == 2
+
+        # Attempting to modify historical v0.1.0 after v0.2.0 is approved must be rejected
+        tampered_v1 = rule1.model_copy(update={"rule_text": "Tampered historical"})
+        rec_tamper = ReviewedRuleRecord(
+            original_candidate_id=rule1.rule_id,
+            rule=tampered_v1,
+            decision=RuleReviewDecision(
+                decision_id="d3",
+                rule_id=rule1.rule_id,
+                video_id="vid_test123",
+                decision="corrected",
+                reviewer="a1",
+            ),
+        )
+        with pytest.raises(RuleReviewError, match="immutable"):
+            RuleReviewService.upsert_reviewed_record(kb, rec_tamper)
+
+    def test_evidence_membership_validation(self) -> None:
+        rule = _make_rule()
+        # Missing valid_evidence_ids rejected
+        with pytest.raises(RuleReviewError, match="valid_evidence_ids"):
+            RuleReviewService.apply_review_decision(
+                rule, video_id="vid_test123", decision="approved", reviewer="a1"
+            )
+        # Unknown evidence ID rejected
+        with pytest.raises(RuleReviewError, match="not found in stored source records"):
+            RuleReviewService.apply_review_decision(
+                rule,
+                video_id="vid_test123",
+                decision="approved",
+                reviewer="a1",
+                valid_evidence_ids={"some_other_id"},
+            )
+        # Wrong video_id in evidence rejected
+        with pytest.raises(RuleReviewError, match="video_id mismatch"):
+            RuleReviewService.apply_review_decision(
+                rule,
+                video_id="different_video",
+                decision="approved",
+                reviewer="a1",
+                valid_evidence_ids={ev.evidence_id for ev in rule.evidence_items},
+            )
 
 
 # ---------------------------------------------------------------------------

@@ -420,3 +420,62 @@ def test_cli_observe_and_timeline_guards(tmp_path: Path) -> None:
 
     # Verify JSON error message serialization stays clean
     assert json.loads('{"status":"ok"}')["status"] == "ok"
+
+
+def test_timeline_excludes_untimed_asr_segments_from_timestamp_alignment(
+    tmp_path: Path,
+) -> None:
+    f0 = tmp_path / "f0.jpg"
+    f0.write_bytes(b"0")
+    svc = TimelineService(video_id="vid_untimed", tolerance_seconds=2.0)
+    svc.add_frame("f0", 0.0, f0)
+
+    asr_res = ASRResult(
+        video_id="vid_untimed",
+        audio_path=tmp_path / "audio.wav",
+        audio_sha256="b" * 64,
+        asr_provider="whisper_cloud",
+        asr_model="whisper-1",
+        full_text_raw="untimed text and timed text",
+        segments=[
+            TranscriptSegment(
+                segment_id="seg_untimed",
+                video_id="vid_untimed",
+                start_seconds=0.0,
+                end_seconds=0.0,
+                text_raw="untimed full transcript",
+                asr_provider="whisper_cloud",
+                asr_model="whisper-1",
+                is_untimed=True,
+            ),
+            TranscriptSegment(
+                segment_id="seg_timed",
+                video_id="vid_untimed",
+                start_seconds=5.0,
+                end_seconds=6.0,
+                text_raw="timed segment",
+                asr_provider="whisper_cloud",
+                asr_model="whisper-1",
+                is_untimed=False,
+            ),
+        ],
+    )
+    added = svc.add_transcript_result(asr_res)
+    assert added == 1  # only timed segment added to timeline records
+
+    svc.align_observations_to_frames()
+    timeline = svc.build_timeline()
+
+    assert timeline.transcript_segment_count == 1
+    assert timeline.untimed_transcript_count == 1
+    assert len(timeline.untimed_transcript_segments) == 1
+    assert timeline.untimed_transcript_segments[0].segment_id == "seg_untimed"
+    assert timeline.untimed_transcript_segments[0].text_raw == "untimed full transcript"
+
+    # Untimed segment must NOT appear in records or associate with frame f0
+    record_ids = {r.source_id for r in timeline.records}
+    assert "seg_untimed" not in record_ids
+    assert "seg_timed" in record_ids
+    frame_rec = next(r for r in timeline.records if r.source_id == "f0")
+    assert "seg_untimed" not in frame_rec.evidence_ids
+

@@ -7,7 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from trader_replication.market_data import MarketDataValidationError, MarketDataValidator
+from trader_replication.market_data import (
+    MarketDataValidationError,
+    MarketDataValidator,
+    detect_market_data_gaps,
+)
 
 
 def _valid_rows() -> list[dict[str, object]]:
@@ -93,3 +97,76 @@ def test_load_csv_and_json(tmp_path: Path) -> None:
     json_path.write_text(json.dumps({"candles": _valid_rows()}), encoding="utf-8")
     json_series = MarketDataValidator.load_file(json_path, asset="ETHUSDT", timeframe="1h")
     assert len(json_series.candles) == 2
+
+
+def test_timestamp_formats_unix_sec_ms_iso_and_naive_policies() -> None:
+    rows = [
+        {"timestamp": 1735689600, "open": 100, "high": 101, "low": 99, "close": 100, "volume": 1},
+        {
+            "timestamp": 1735693200000,  # Unix milliseconds
+            "open": 100,
+            "high": 101,
+            "low": 99,
+            "close": 100,
+            "volume": 1,
+        },
+        {
+            "timestamp": "2025-01-01T02:00:00Z",
+            "open": 100,
+            "high": 101,
+            "low": 99,
+            "close": 100,
+            "volume": 1,
+        },
+        {
+            "timestamp": "2025-01-01T08:00:00+05:00",  # 03:00Z
+            "open": 100,
+            "high": 101,
+            "low": 99,
+            "close": 100,
+            "volume": 1,
+        },
+        {
+            "timestamp": "2025-01-01T04:00:00",  # naive -> UTC under default policy
+            "open": 100,
+            "high": 101,
+            "low": 99,
+            "close": 100,
+            "volume": 1,
+        },
+    ]
+    series = MarketDataValidator.validate_rows(rows, asset="BTCUSDT", timeframe="1h")
+    assert [c.timestamp.hour for c in series.candles] == [0, 1, 2, 3, 4]
+
+    # Reject naive timestamps when naive_timestamp_policy="reject"
+    with pytest.raises(MarketDataValidationError, match="Naive timestamp"):
+        MarketDataValidator.validate_rows(
+            [rows[-1]],
+            asset="BTCUSDT",
+            timeframe="1h",
+            naive_timestamp_policy="reject",
+        )
+
+
+def test_gap_detection_catches_single_and_multiple_missing_candles() -> None:
+    # 1m candles: 10:00, 10:02 (1 missing), 10:05 (2 missing)
+    rows = [
+        {
+            "timestamp": "2025-01-01T10:00:00Z",
+            "open": 100, "high": 101, "low": 99, "close": 100, "volume": 1,
+        },
+        {
+            "timestamp": "2025-01-01T10:02:00Z",
+            "open": 100, "high": 101, "low": 99, "close": 100, "volume": 1,
+        },
+        {
+            "timestamp": "2025-01-01T10:05:00Z",
+            "open": 100, "high": 101, "low": 99, "close": 100, "volume": 1,
+        },
+    ]
+    series = MarketDataValidator.validate_rows(rows, asset="BTCUSDT", timeframe="1m")
+    gaps = detect_market_data_gaps(series.candles, "1m")
+    assert len(gaps) == 2
+    assert "1 missing 1m" in gaps[0]
+    assert "2 missing 1m" in gaps[1]
+

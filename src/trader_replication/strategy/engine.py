@@ -28,7 +28,7 @@ from trader_replication.strategy.mapper import MappedRuleSpec, StrategyEngineErr
 
 
 def _det_id(prefix: str, seed: str) -> str:
-    return f"{prefix}_" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
 
 
 class DeterministicStrategyEngine:
@@ -294,7 +294,12 @@ class DeterministicStrategyEngine:
         for _group_name in sorted(groups.keys()):
             g_specs = groups[_group_name]
             operators = {s.rule.group_operator for s in g_specs}
-            op = "OR" if "OR" in operators and len(operators) == 1 else "AND"
+            if len(operators) > 1:
+                raise StrategyEngineError(
+                    f"Conflicting group_operator values in condition_group "
+                    f"'{_group_name}': {sorted(operators)}."
+                )
+            op = next(iter(operators))
 
             g_long: list[str] = []
             g_short: list[str] = []
@@ -346,6 +351,27 @@ class DeterministicStrategyEngine:
                 f"StrategyConfig timeframe '{config.timeframe}' does not match "
                 f"market_data timeframe '{market_data.timeframe}'."
             )
+        if (
+            config.exchange != "unknown"
+            and market_data.exchange != "unknown"
+            and config.exchange != market_data.exchange
+        ):
+            raise StrategyEngineError(
+                f"StrategyConfig exchange '{config.exchange}' does not match "
+                f"market_data exchange '{market_data.exchange}'."
+            )
+
+        # Validate rule-group operator consistency upfront (even for empty candles)
+        entry_groups_check: dict[str, set[str]] = {}
+        for r in rules:
+            if r.category in {"setup", "entry"}:
+                entry_groups_check.setdefault(r.condition_group, set()).add(r.group_operator)
+        for grp_name, ops in sorted(entry_groups_check.items()):
+            if len(ops) > 1:
+                raise StrategyEngineError(
+                    f"Conflicting group_operator values in condition_group "
+                    f"'{grp_name}': {sorted(ops)}."
+                )
 
         mapped_specs = [map_rule(rule, config) for rule in rules]
         rule_mappings = [s.mapping for s in mapped_specs]
@@ -529,11 +555,22 @@ class DeterministicStrategyEngine:
                 for s in supported_specs
                 if s.rule.rule_id in triggered_ids
             }
-            sig_seed = (
-                f"{config.strategy_id}:{config.strategy_version}:"
-                f"{current_candle.timestamp.isoformat()}:"
-                f"{action}:{','.join(sorted(triggered_ids))}"
-            )
+            sig_payload = {
+                "strategy_id": config.strategy_id,
+                "strategy_version": config.strategy_version,
+                "asset": market_data.asset,
+                "timeframe": market_data.timeframe,
+                "exchange": market_data.exchange,
+                "signal_timing": config.signal_timing,
+                "timestamp": current_candle.timestamp.isoformat(),
+                "action": action,
+                "price": entry_price if action != "hold" else None,
+                "stop_loss_price": sl_price,
+                "take_profit_price": tp_price,
+                "rule_versions": rule_versions,
+                "triggered_by_rule_ids": sorted(triggered_ids),
+            }
+            sig_seed = json.dumps(sig_payload, sort_keys=True, separators=(",", ":"))
             signals.append(
                 StrategySignal(
                     signal_id=_det_id("sig", sig_seed),
@@ -553,22 +590,18 @@ class DeterministicStrategyEngine:
                 )
             )
 
-        data_hash = hashlib.sha1(
-            json.dumps(
-                [c.model_dump(mode="json") for c in candles],
-                sort_keys=True,
-            ).encode("utf-8")
-        ).hexdigest()[:12]
-        rules_hash = hashlib.sha1(
-            json.dumps(
-                [r.model_dump(mode="json") for r in rules],
-                sort_keys=True,
-            ).encode("utf-8")
-        ).hexdigest()[:12]
-        cfg_hash = hashlib.sha1(
-            config.model_dump_json().encode("utf-8")
-        ).hexdigest()[:12]
-        run_seed = f"{data_hash}:{rules_hash}:{cfg_hash}"
+        run_payload = {
+            "market_metadata": {
+                "asset": market_data.asset,
+                "timeframe": market_data.timeframe,
+                "exchange": market_data.exchange,
+                "source": market_data.source,
+            },
+            "candles": [c.model_dump(mode="json") for c in candles],
+            "rules": [r.model_dump(mode="json") for r in rules],
+            "config": config.model_dump(mode="json"),
+        }
+        run_seed = json.dumps(run_payload, sort_keys=True, separators=(",", ":"))
 
         return StrategyRunResult(
             run_id=_det_id("srun", run_seed),

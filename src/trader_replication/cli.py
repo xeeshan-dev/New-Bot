@@ -1423,6 +1423,29 @@ def review_rule_cmd(
             raise typer.Exit(code=2)
         parsed_corrections = loaded
 
+    processed_vid_dir = settings.resolved_paths()["processed_dir"] / video_id
+    valid_evidence_ids: set[str] = set()
+    obs_dir = processed_vid_dir / "observations"
+    if obs_dir.exists():
+        for obs_file in obs_dir.glob("obs_*.json"):
+            obs_obj = ScreenObservation.model_validate_json(
+                obs_file.read_text(encoding="utf-8")
+            )
+            valid_evidence_ids.add(obs_obj.observation_id)
+    tr_dir = processed_vid_dir / "transcripts"
+    if tr_dir.exists():
+        for tr_file in tr_dir.glob("*/transcript_raw.json"):
+            asr_obj = ASRResult.model_validate_json(
+                tr_file.read_text(encoding="utf-8")
+            )
+            valid_evidence_ids.update(s.segment_id for s in asr_obj.segments)
+    rev_ev_path = processed_vid_dir / "events" / "reviewed_events.json"
+    if rev_ev_path.exists():
+        rev_bundle = EventReviewService.load_reviewed_events(rev_ev_path)
+        for rec in rev_bundle.reviewed_events:
+            valid_evidence_ids.add(rec.event.event_id)
+            valid_evidence_ids.update(rec.event.evidence_ids)
+
     try:
         record = RuleReviewService.apply_review_decision(
             candidate,
@@ -1431,6 +1454,7 @@ def review_rule_cmd(
             reviewer=reviewer,
             corrections=parsed_corrections,
             rationale=rationale,
+            valid_evidence_ids=valid_evidence_ids,
         )
     except RuleReviewError as exc:
         typer.secho(f"Review validation error: {exc}", fg=typer.colors.RED, err=True)

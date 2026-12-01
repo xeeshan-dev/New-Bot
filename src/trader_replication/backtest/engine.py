@@ -10,6 +10,7 @@ from pathlib import Path
 
 from trader_replication.backtest.metrics import compute_performance_metrics
 from trader_replication.backtest.splits import compute_chronological_splits
+from trader_replication.market_data import detect_market_data_gaps
 from trader_replication.schemas.backtest import (
     BacktestReport,
     BacktestRunConfig,
@@ -180,6 +181,24 @@ class BacktestEngine:
                 f"Strategy timeframe '{strategy_result.timeframe}' does not match "
                 f"market data timeframe '{market_data.timeframe}'."
             )
+        if (
+            strategy_result.exchange != "unknown"
+            and market_data.exchange != "unknown"
+            and strategy_result.exchange != market_data.exchange
+        ):
+            raise BacktestError(
+                f"Strategy exchange '{strategy_result.exchange}' does not match "
+                f"market data exchange '{market_data.exchange}'."
+            )
+        if (
+            config.exchange != "unknown"
+            and market_data.exchange != "unknown"
+            and config.exchange != market_data.exchange
+        ):
+            raise BacktestError(
+                f"BacktestRunConfig exchange '{config.exchange}' does not match "
+                f"market data exchange '{market_data.exchange}'."
+            )
         for idx, (c, s) in enumerate(zip(candles, signals, strict=True)):
             if s.timestamp != c.timestamp:
                 raise BacktestError(
@@ -190,6 +209,11 @@ class BacktestEngine:
                 raise BacktestError(
                     f"Signal asset mismatch at index {idx}: "
                     f"'{s.asset}' != '{market_data.asset}'."
+                )
+            if s.timeframe != "unknown" and s.timeframe != market_data.timeframe:
+                raise BacktestError(
+                    f"Signal timeframe mismatch at index {idx}: "
+                    f"'{s.timeframe}' != '{market_data.timeframe}'."
                 )
 
         warnings: list[str] = []
@@ -217,6 +241,7 @@ class BacktestEngine:
             candles=candles,
             signals=signals,
             asset=market_data.asset,
+            timeframe=market_data.timeframe,
             config=config,
         )
         warnings.extend(sim_warnings)
@@ -240,6 +265,7 @@ class BacktestEngine:
                 candles=sp_candles,
                 signals=sp_signals,
                 asset=market_data.asset,
+                timeframe=market_data.timeframe,
                 config=config,
             )
             sp_metrics = compute_performance_metrics(
@@ -260,32 +286,32 @@ class BacktestEngine:
         rule_versions = {
             m.rule_id: m.rule_version for m in strategy_result.rule_mappings
         }
-        candles_hash = hashlib.sha1(
-            json.dumps(
-                [c.model_dump(mode="json") for c in candles],
-                sort_keys=True,
-            ).encode("utf-8")
-        ).hexdigest()[:12]
-        cfg_hash = hashlib.sha1(
-            config.model_dump_json().encode("utf-8")
-        ).hexdigest()[:12]
-        run_id = _det_id(
-            "brun",
-            f"{config.backtest_id}:{strategy_result.run_id}:{candles_hash}:{cfg_hash}",
-        )
+        market_meta = {
+            "asset": market_data.asset,
+            "timeframe": market_data.timeframe,
+            "exchange": market_data.exchange,
+            "source": market_data.source,
+            "candle_count": len(candles),
+        }
+        run_payload = {
+            "strategy_run_id": strategy_result.run_id,
+            "strategy_id": strategy_result.strategy_id,
+            "strategy_version": strategy_result.strategy_version,
+            "rule_versions": rule_versions,
+            "market_metadata": market_meta,
+            "candles": [c.model_dump(mode="json") for c in candles],
+            "config": config.model_dump(mode="json"),
+        }
+        run_id = "brun_" + hashlib.sha256(
+            json.dumps(run_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
         return BacktestReport(
             run_id=run_id,
             backtest_config=config,
             strategy_id=strategy_result.strategy_id,
             strategy_version=strategy_result.strategy_version,
             rule_versions=rule_versions,
-            market_metadata={
-                "asset": market_data.asset,
-                "timeframe": market_data.timeframe,
-                "exchange": market_data.exchange,
-                "source": market_data.source,
-                "candle_count": len(candles),
-            },
+            market_metadata=market_meta,
             unsupported_rules=strategy_result.unsupported_rules,
             unresolved_parameters=strategy_result.unresolved_parameters,
             warnings=warnings,
@@ -301,21 +327,11 @@ class BacktestEngine:
         candles: list[MarketCandle],
         signals: list[StrategySignal],
         asset: str,
+        timeframe: str,
         config: BacktestRunConfig,
     ) -> tuple[list[TradeRecord], list[EquityPoint], list[str]]:
         """Simulate one chronological window independently with fresh capital."""
-        warnings: list[str] = []
-        if len(candles) >= 2:
-            expected_step = (candles[1].timestamp - candles[0].timestamp).total_seconds()
-            if expected_step > 0:
-                for i in range(1, len(candles)):
-                    gap = (candles[i].timestamp - candles[i - 1].timestamp).total_seconds()
-                    if gap > expected_step * 2.5:
-                        warnings.append(
-                            f"Market data gap detected before "
-                            f"{candles[i].timestamp.isoformat()}: "
-                            f"{gap:.0f}s (expected ~{expected_step:.0f}s)."
-                        )
+        warnings = detect_market_data_gaps(candles, timeframe)
 
         fee_rate = config.costs.fee_bps / 10000.0
         cash = config.initial_capital
@@ -394,65 +410,91 @@ class BacktestEngine:
                 )
             )
 
+        def _execute_order(
+            order: _PendingOrder,
+            *,
+            raw_price: float,
+            exec_ts: datetime,
+        ) -> None:
+            nonlocal pos, cash
+            if order.action == "exit" and pos is not None:
+                frac = config.partial_exit_fraction
+                if frac is not None and pos.qty > 0.0:
+                    close_qty = pos.qty * frac
+                    _close_quantity(
+                        pos,
+                        close_qty=close_qty,
+                        raw_exit=raw_price,
+                        exit_ts=exec_ts,
+                        reason="partial_exit",
+                    )
+                    if pos.qty <= 1e-12:
+                        pos = None
+                else:
+                    _close_quantity(
+                        pos,
+                        close_qty=pos.qty,
+                        raw_exit=raw_price,
+                        exit_ts=exec_ts,
+                        reason="signal_exit",
+                    )
+                    pos = None
+            elif order.action in {"enter_long", "enter_short"} and pos is None:
+                is_long = order.action == "enter_long"
+                entry_fill = self._apply_slippage_and_spread(
+                    raw_price,
+                    is_buy=is_long,
+                    slippage_bps=config.costs.slippage_bps,
+                    spread_bps=config.costs.spread_bps,
+                )
+                qty = self._compute_quantity(
+                    config,
+                    cash,
+                    entry_fill,
+                    order.stop_loss_price,
+                    side="long" if is_long else "short",
+                )
+                if qty > 0.0:
+                    entry_fee = entry_fill * qty * fee_rate
+                    cash -= entry_fee
+                    pos = _OpenPosition(
+                        side="long" if is_long else "short",
+                        qty=qty,
+                        initial_qty=qty,
+                        entry_timestamp=exec_ts,
+                        raw_entry_price=raw_price,
+                        entry_fill_price=entry_fill,
+                        entry_fee=entry_fee,
+                        stop_loss_price=order.stop_loss_price,
+                        take_profit_price=order.take_profit_price,
+                        triggered_rule_ids=order.triggered_rule_ids,
+                        rule_versions=order.rule_versions,
+                    )
+
         for idx, candle in enumerate(candles):
             sig = signals[idx]
 
-            # 1. Execute pending order from previous candle's close at this candle's open
+            # 1a. Execute pending order from previous candle's close at this candle's open
             if pending is not None:
-                if pending.action == "exit" and pos is not None:
-                    frac = config.partial_exit_fraction
-                    if frac is not None and pos.qty > 0.0:
-                        close_qty = pos.qty * frac
-                        _close_quantity(
-                            pos,
-                            close_qty=close_qty,
-                            raw_exit=candle.open,
-                            exit_ts=candle.timestamp,
-                            reason="partial_exit",
-                        )
-                        if pos.qty <= 1e-12:
-                            pos = None
-                    else:
-                        _close_quantity(
-                            pos,
-                            close_qty=pos.qty,
-                            raw_exit=candle.open,
-                            exit_ts=candle.timestamp,
-                            reason="signal_exit",
-                        )
-                        pos = None
-                elif pending.action in {"enter_long", "enter_short"} and pos is None:
-                    is_long = pending.action == "enter_long"
-                    entry_fill = self._apply_slippage_and_spread(
-                        candle.open,
-                        is_buy=is_long,
-                        slippage_bps=config.costs.slippage_bps,
-                        spread_bps=config.costs.spread_bps,
-                    )
-                    qty = self._compute_quantity(
-                        config,
-                        cash,
-                        entry_fill,
-                        pending.stop_loss_price,
-                        side="long" if is_long else "short",
-                    )
-                    if qty > 0.0:
-                        entry_fee = entry_fill * qty * fee_rate
-                        cash -= entry_fee
-                        pos = _OpenPosition(
-                            side="long" if is_long else "short",
-                            qty=qty,
-                            initial_qty=qty,
-                            entry_timestamp=candle.timestamp,
-                            raw_entry_price=candle.open,
-                            entry_fill_price=entry_fill,
-                            entry_fee=entry_fee,
-                            stop_loss_price=pending.stop_loss_price,
-                            take_profit_price=pending.take_profit_price,
-                            triggered_rule_ids=pending.triggered_rule_ids,
-                            rule_versions=pending.rule_versions,
-                        )
+                _execute_order(pending, raw_price=candle.open, exec_ts=candle.timestamp)
                 pending = None
+
+            # 1b. Execute candle_open signals immediately at current candle's open
+            if (
+                sig.signal_timing == "candle_open"
+                and sig.action in {"enter_long", "enter_short", "exit"}
+            ):
+                _execute_order(
+                    _PendingOrder(
+                        action=sig.action,
+                        stop_loss_price=sig.stop_loss_price,
+                        take_profit_price=sig.take_profit_price,
+                        triggered_rule_ids=sig.triggered_by_rule_ids,
+                        rule_versions=sig.rule_versions,
+                    ),
+                    raw_price=candle.open,
+                    exec_ts=candle.timestamp,
+                )
 
             # 2. Check intrabar SL/TP and funding for active position
             if pos is not None:
@@ -488,8 +530,11 @@ class BacktestEngine:
                     )
                     pos = None
 
-            # 3. Queue new signal (for next candle open unless explicit_same_close)
-            if sig.action in {"enter_long", "enter_short", "exit"}:
+            # 3. Queue candle_close signals (for next candle open unless explicit_same_close)
+            if (
+                sig.signal_timing != "candle_open"
+                and sig.action in {"enter_long", "enter_short", "exit"}
+            ):
                 if (
                     config.execution_timing == "explicit_same_close"
                     and config.allow_same_bar_close_fill

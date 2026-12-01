@@ -5,9 +5,10 @@ from __future__ import annotations
 import csv
 import json
 import math
+import re
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
@@ -27,13 +28,86 @@ class MarketDataValidationError(RuntimeError):
     """Raised when market data fails schema, ordering, or integrity checks."""
 
 
-def _parse_timestamp(raw: Any) -> datetime:
+TimestampUnit = Literal["auto", "seconds", "milliseconds"]
+NaiveTimestampPolicy = Literal["utc", "reject"]
+
+_TIMEFRAME_RE = re.compile(r"^(\d+)([mhdw])$", re.IGNORECASE)
+_TIMEFRAME_MULTIPLIERS: dict[str, int] = {
+    "m": 60,
+    "h": 3600,
+    "d": 86400,
+    "w": 604800,
+}
+
+
+def timeframe_to_seconds(timeframe: str) -> float | None:
+    """Convert a standard timeframe string (e.g. 1m, 5m, 15m, 1h, 4h, 1d) to seconds."""
+    m = _TIMEFRAME_RE.match(timeframe.strip())
+    if m is None:
+        return None
+    qty = int(m.group(1))
+    unit = m.group(2).lower()
+    if qty <= 0:
+        return None
+    return float(qty * _TIMEFRAME_MULTIPLIERS[unit])
+
+
+def detect_market_data_gaps(
+    candles: list[MarketCandle],
+    timeframe: str,
+    *,
+    tolerance_ratio: float = 0.1,
+) -> list[str]:
+    """Detect missing or irregular candle intervals using the declared timeframe."""
+    if len(candles) < 2:
+        return []
+    expected = timeframe_to_seconds(timeframe)
+    if expected is None:
+        deltas = sorted(
+            (candles[i].timestamp - candles[i - 1].timestamp).total_seconds()
+            for i in range(1, len(candles))
+        )
+        expected = deltas[len(deltas) // 2] if deltas else 0.0
+    if expected <= 0.0:
+        return []
+
+    max_allowed = expected * (1.0 + tolerance_ratio)
+    min_allowed = expected * (1.0 - tolerance_ratio)
+    warnings: list[str] = []
+    for i in range(1, len(candles)):
+        gap = (candles[i].timestamp - candles[i - 1].timestamp).total_seconds()
+        if gap > max_allowed:
+            missing_est = max(1, round(gap / expected) - 1)
+            warnings.append(
+                f"Market data gap detected before {candles[i].timestamp.isoformat()}: "
+                f"{gap:.0f}s (~{missing_est} missing {timeframe} candle(s), "
+                f"expected {expected:.0f}s)."
+            )
+        elif gap < min_allowed:
+            warnings.append(
+                f"Irregular short interval before {candles[i].timestamp.isoformat()}: "
+                f"{gap:.0f}s (expected {expected:.0f}s for {timeframe})."
+            )
+    return warnings
+
+
+def _parse_timestamp(
+    raw: Any,
+    *,
+    timestamp_unit: TimestampUnit = "auto",
+    naive_timestamp_policy: NaiveTimestampPolicy = "utc",
+) -> datetime:
     if isinstance(raw, datetime):
         dt = raw
     elif isinstance(raw, int | float) and not isinstance(raw, bool):
-        if not math.isfinite(float(raw)):
+        val = float(raw)
+        if not math.isfinite(val):
             raise MarketDataValidationError(f"Non-finite numeric timestamp: {raw}")
-        dt = datetime.fromtimestamp(float(raw), tz=UTC)
+        if timestamp_unit == "milliseconds" or (
+            timestamp_unit == "auto" and abs(val) >= 1e11
+        ):
+            val = val / 1000.0
+        dt = datetime.fromtimestamp(val, tz=UTC)
     elif isinstance(raw, str):
         text = raw.strip()
         if not text:
@@ -48,6 +122,10 @@ def _parse_timestamp(raw: Any) -> datetime:
         raise MarketDataValidationError(f"Unsupported timestamp value: {raw!r}")
 
     if dt.tzinfo is None:
+        if naive_timestamp_policy == "reject":
+            raise MarketDataValidationError(
+                f"Naive timestamp without timezone rejected: {raw!r}"
+            )
         return dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC)
 
@@ -81,6 +159,8 @@ class MarketDataValidator:
         timeframe: str,
         exchange: str = "unknown",
         source: str = "configurable",
+        timestamp_unit: TimestampUnit = "auto",
+        naive_timestamp_policy: NaiveTimestampPolicy = "utc",
     ) -> MarketDataSeries:
         """Validate a sequence of OHLCV mapping rows into a MarketDataSeries."""
         if not asset.strip():
@@ -108,7 +188,11 @@ class MarketDataValidator:
                     f"Row {idx}: missing required column(s): {row_missing}"
                 )
 
-            ts = _parse_timestamp(row["timestamp"])
+            ts = _parse_timestamp(
+                row["timestamp"],
+                timestamp_unit=timestamp_unit,
+                naive_timestamp_policy=naive_timestamp_policy,
+            )
             if ts in seen_timestamps:
                 raise MarketDataValidationError(
                     f"Duplicate candle timestamp detected at row {idx}: {ts.isoformat()}"

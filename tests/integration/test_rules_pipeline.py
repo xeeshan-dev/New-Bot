@@ -80,12 +80,14 @@ def test_end_to_end_rule_pipeline(tmp_path: Path) -> None:
         else:
             decision_str = "rejected"
 
+        valid_ids = {ev.evidence_id for ev in rule.evidence_items}
         record = RuleReviewService.apply_review_decision(
             rule,
             video_id=video_id,
             decision=decision_str,
             reviewer="test_reviewer",
             rationale=f"Test review: {decision_str}",
+            valid_evidence_ids=valid_ids,
         )
 
         # Create version

@@ -9,6 +9,7 @@ so assignments are globally optimal and independent of input ordering.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections import deque
 from datetime import UTC, datetime, timedelta
 
@@ -28,7 +29,7 @@ class TradeMatchingError(RuntimeError):
 
 
 def _det_id(prefix: str, seed: str) -> str:
-    return f"{prefix}_" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
 
 
 def _event_timestamp_as_dt(
@@ -343,14 +344,51 @@ class TradeMatchingService:
         missed = sum(1 for r in results if r.classification == "missed")
         unmatchable = sum(1 for r in results if r.classification == "unmatchable")
 
-        anchor_str = anchor.isoformat() if anchor is not None else "none"
-        report_id = _det_id(
-            "mrpt",
-            (
-                f"{config.matching_id}:{anchor_str}:"
-                f"{len(reference_events)}:{len(strategy_signals)}"
-            ),
+        sorted_sigs_for_hash = sorted(
+            strategy_signals,
+            key=lambda s: (s.timestamp, s.signal_id),
         )
+        fingerprint_payload = {
+            "config": config.model_dump(mode="json"),
+            "anchor": anchor.isoformat() if anchor is not None else None,
+            "events": [
+                {
+                    "event_id": e.event_id,
+                    "video_id": e.video_id,
+                    "timestamp_seconds": e.timestamp_seconds,
+                    "event_type": e.event_type,
+                    "asset": e.asset,
+                    "side": e.side,
+                    "price": e.price,
+                    "stop_loss": e.stop_loss,
+                    "take_profit": e.take_profit,
+                    "context_kind": e.context_kind,
+                    "is_live_trade": e.is_live_trade,
+                    "review_status": e.review_status,
+                    "evidence_ids": sorted(e.evidence_ids),
+                }
+                for e in sorted_events
+            ],
+            "signals": [
+                {
+                    "signal_id": s.signal_id,
+                    "timestamp": s.timestamp.isoformat(),
+                    "asset": s.asset,
+                    "timeframe": s.timeframe,
+                    "action": s.action,
+                    "signal_timing": s.signal_timing,
+                    "price": s.price,
+                    "stop_loss_price": s.stop_loss_price,
+                    "take_profit_price": s.take_profit_price,
+                    "rule_versions": s.rule_versions,
+                }
+                for s in sorted_sigs_for_hash
+            ],
+        }
+        canonical = json.dumps(
+            fingerprint_payload, sort_keys=True, separators=(",", ":")
+        )
+        report_id = _det_id("mrpt", canonical)
 
         return MatchingReport(
             report_id=report_id,

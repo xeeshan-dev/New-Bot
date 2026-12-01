@@ -17,7 +17,7 @@ from typing import Any
 
 from trader_replication.logging import get_logger
 from trader_replication.schemas.media import SourceVideo
-from trader_replication.schemas.transcription import ASRResult
+from trader_replication.schemas.transcription import ASRResult, TranscriptSegment
 from trader_replication.schemas.vision import (
     AlignmentConfidence,
     ScreenObservation,
@@ -65,7 +65,9 @@ class TimelineService:
         self.tolerance_seconds = tolerance_seconds
         self._video = video
         self._records: list[TimelineRecord] = []
+        self._untimed_segments: list[TranscriptSegment] = []
         self._seen_source_ids: set[str] = set()
+        self._seen_untimed_ids: set[str] = set()
         self._seen_obs_frame_providers: set[tuple[str, str]] = set()
 
     def set_video_metadata(self, video: SourceVideo) -> None:
@@ -190,9 +192,18 @@ class TimelineService:
         return record
 
     def add_transcript_result(self, asr_result: ASRResult) -> int:
-        """Add all segments from an ASRResult and return count of newly added records."""
+        """Add timed segments to timeline and preserve untimed segments separately."""
         added = 0
         for seg in asr_result.segments:
+            if seg.is_untimed:
+                if seg.segment_id not in self._seen_untimed_ids:
+                    self._seen_untimed_ids.add(seg.segment_id)
+                    self._untimed_segments.append(seg)
+                    logger.info(
+                        "timeline_untimed_segment_preserved",
+                        extra={"segment_id": seg.segment_id},
+                    )
+                continue
             rec = self.add_transcript_segment(
                 seg.segment_id,
                 seg.start_seconds,
@@ -273,11 +284,15 @@ class TimelineService:
             transcript_segment_count=sum(
                 1 for r in records if r.record_type == "transcript_segment"
             ),
+            untimed_transcript_count=len(self._untimed_segments),
             records=records,
+            untimed_transcript_segments=list(self._untimed_segments),
         )
 
     def clear(self) -> None:
         """Reset all stored records and deduplication state."""
         self._records.clear()
+        self._untimed_segments.clear()
         self._seen_source_ids.clear()
+        self._seen_untimed_ids.clear()
         self._seen_obs_frame_providers.clear()

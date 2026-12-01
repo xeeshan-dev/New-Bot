@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from trader_replication.schemas.transcription import TranscriptSegment
+
 # ---------------------------------------------------------------------------
 # Literals / enums
 # ---------------------------------------------------------------------------
@@ -189,5 +191,7 @@ class VideoTimeline(BaseModel):
     frame_count: int = Field(default=0, ge=0)
     observation_count: int = Field(default=0, ge=0)
     transcript_segment_count: int = Field(default=0, ge=0)
+    untimed_transcript_count: int = Field(default=0, ge=0)
     records: list[TimelineRecord] = Field(default_factory=list)
+    untimed_transcript_segments: list[TranscriptSegment] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=_utc_now)

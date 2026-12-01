@@ -25,6 +25,14 @@ from trader_replication.schemas.rules import (
 _IMMUTABLE_REVIEW_FIELDS = frozenset({"rule_id", "version", "review_status", "created_at"})
 
 
+def _canonical_rule_content(rule: StrategyRule) -> dict[str, Any]:
+    """Return canonical rule content excluding volatile audit timestamps."""
+    data = rule.model_dump(mode="json")
+    data.pop("created_at", None)
+    data.pop("approved_at", None)
+    return data
+
+
 class RuleReviewService:
     """Persist candidate rules, apply human decisions, version rules, and export."""
 
@@ -69,6 +77,7 @@ class RuleReviewService:
         corrections: dict[str, Any] | None = None,
         rationale: str = "",
         valid_evidence_ids: set[str] | None = None,
+        allow_unverified_evidence_ids: bool = False,
     ) -> ReviewedRuleRecord:
         """Apply a human review decision without mutating the original candidate."""
         if not reviewer.strip():
@@ -128,7 +137,14 @@ class RuleReviewService:
                     f"Evidence video_id mismatch on rule '{reviewed_rule.rule_id}': "
                     f"expected '{video_id}', got {mismatched_vids}."
                 )
-            if valid_evidence_ids is not None:
+            if valid_evidence_ids is None:
+                if not allow_unverified_evidence_ids:
+                    raise RuleReviewError(
+                        f"Cannot approve rule '{reviewed_rule.rule_id}': "
+                        "valid_evidence_ids must be provided to verify source membership "
+                        "(or pass allow_unverified_evidence_ids=True explicitly)."
+                    )
+            else:
                 missing_ids = [
                     ev.evidence_id
                     for ev in reviewed_rule.evidence_items
@@ -163,15 +179,29 @@ class RuleReviewService:
         kb: RuleKnowledgeBase,
         record: ReviewedRuleRecord,
     ) -> RuleKnowledgeBase:
-        """Insert or replace a reviewed rule, enforcing immutable approved versions."""
+        """Insert or replace a reviewed rule, enforcing immutable historical versions."""
         existing_rule = next(
             (r for r in kb.rules if r.rule_id == record.rule.rule_id), None
         )
+        new_canon = _canonical_rule_content(record.rule)
+
+        # Check ALL historical versions for (rule_id, version) immutability
+        for hist in kb.rule_versions:
+            if (
+                hist.rule_id == record.rule.rule_id
+                and hist.version == record.rule.version
+                and _canonical_rule_content(hist.rule_snapshot) != new_canon
+            ):
+                raise RuleReviewError(
+                    f"Historical version '{record.rule.rule_id}' v{record.rule.version} "
+                    "is immutable and cannot be modified; create a new version."
+                )
+
         if (
             existing_rule is not None
             and existing_rule.review_status in {"approved", "corrected"}
             and existing_rule.version == record.rule.version
-            and existing_rule != record.rule
+            and _canonical_rule_content(existing_rule) != new_canon
         ):
             raise RuleReviewError(
                 f"Cannot overwrite already-approved rule '{record.rule.rule_id}' "
@@ -237,7 +267,16 @@ class RuleReviewService:
         kb: RuleKnowledgeBase,
         version: RuleVersion,
     ) -> RuleKnowledgeBase:
-        """Append a version record to the knowledge base."""
+        """Append a version record to the knowledge base, enforcing immutability."""
+        new_canon = _canonical_rule_content(version.rule_snapshot)
+        for existing in kb.rule_versions:
+            if existing.rule_id == version.rule_id and existing.version == version.version:
+                if _canonical_rule_content(existing.rule_snapshot) != new_canon:
+                    raise RuleReviewError(
+                        f"Historical version '{version.rule_id}' v{version.version} "
+                        "already exists with different content."
+                    )
+                return kb
         versions = list(kb.rule_versions)
         versions.append(version)
         return kb.model_copy(update={"rule_versions": versions})
