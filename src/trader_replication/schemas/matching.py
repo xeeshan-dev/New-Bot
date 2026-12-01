@@ -310,6 +310,7 @@ class PaperSessionState(BaseModel):
     session_id: str
     asset: str
     timeframe: str
+    exchange: str | None = None
     strategy_version: str = "unknown"
     config_fingerprint: str | None = None
     market_type: Literal["spot", "perpetual_futures", "unknown"] = "unknown"

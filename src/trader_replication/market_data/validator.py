@@ -31,7 +31,7 @@ class MarketDataValidationError(RuntimeError):
 TimestampUnit = Literal["auto", "seconds", "milliseconds"]
 NaiveTimestampPolicy = Literal["utc", "reject"]
 
-_TIMEFRAME_RE = re.compile(r"^(\d+)([mhdw])$", re.IGNORECASE)
+_TIMEFRAME_RE = re.compile(r"^(\d+)([mhHdDwW])$")
 _TIMEFRAME_MULTIPLIERS: dict[str, int] = {
     "m": 60,
     "h": 3600,
@@ -41,7 +41,11 @@ _TIMEFRAME_MULTIPLIERS: dict[str, int] = {
 
 
 def timeframe_to_seconds(timeframe: str) -> float | None:
-    """Convert a standard timeframe string (e.g. 1m, 5m, 15m, 1h, 4h, 1d) to seconds."""
+    """Convert a fixed-length timeframe string (e.g. 1m, 5m, 15m, 1h, 4h, 1d) to seconds.
+
+    Case-sensitive for ``m`` (minute) vs ``M`` (month): variable-length monthly
+    timeframes like ``1M`` return ``None`` rather than being treated as ``1m``.
+    """
     m = _TIMEFRAME_RE.match(timeframe.strip())
     if m is None:
         return None
@@ -91,6 +95,27 @@ def detect_market_data_gaps(
     return warnings
 
 
+_NUMERIC_STR_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+
+
+def _numeric_to_utc_datetime(
+    val: float,
+    *,
+    raw: Any,
+    timestamp_unit: TimestampUnit,
+) -> datetime:
+    if not math.isfinite(val):
+        raise MarketDataValidationError(f"Non-finite numeric timestamp: {raw}")
+    if timestamp_unit == "milliseconds" or (
+        timestamp_unit == "auto" and abs(val) >= 1e11
+    ):
+        val = val / 1000.0
+    try:
+        return datetime.fromtimestamp(val, tz=UTC)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise MarketDataValidationError(f"Out-of-range numeric timestamp {raw!r}: {exc}") from exc
+
+
 def _parse_timestamp(
     raw: Any,
     *,
@@ -100,24 +125,26 @@ def _parse_timestamp(
     if isinstance(raw, datetime):
         dt = raw
     elif isinstance(raw, int | float) and not isinstance(raw, bool):
-        val = float(raw)
-        if not math.isfinite(val):
-            raise MarketDataValidationError(f"Non-finite numeric timestamp: {raw}")
-        if timestamp_unit == "milliseconds" or (
-            timestamp_unit == "auto" and abs(val) >= 1e11
-        ):
-            val = val / 1000.0
-        dt = datetime.fromtimestamp(val, tz=UTC)
+        dt = _numeric_to_utc_datetime(
+            float(raw), raw=raw, timestamp_unit=timestamp_unit
+        )
     elif isinstance(raw, str):
         text = raw.strip()
         if not text:
             raise MarketDataValidationError("Empty timestamp string.")
-        if text.endswith("Z"):
-            text = text[:-1] + "+00:00"
-        try:
-            dt = datetime.fromisoformat(text)
-        except ValueError as exc:
-            raise MarketDataValidationError(f"Invalid ISO timestamp '{raw}': {exc}") from exc
+        if _NUMERIC_STR_RE.match(text):
+            dt = _numeric_to_utc_datetime(
+                float(text), raw=raw, timestamp_unit=timestamp_unit
+            )
+        else:
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            try:
+                dt = datetime.fromisoformat(text)
+            except ValueError as exc:
+                raise MarketDataValidationError(
+                    f"Invalid ISO timestamp '{raw}': {exc}"
+                ) from exc
     else:
         raise MarketDataValidationError(f"Unsupported timestamp value: {raw!r}")
 
@@ -238,6 +265,8 @@ class MarketDataValidator:
         timeframe: str,
         exchange: str = "unknown",
         source: str | None = None,
+        timestamp_unit: TimestampUnit = "auto",
+        naive_timestamp_policy: NaiveTimestampPolicy = "utc",
     ) -> MarketDataSeries:
         """Load and validate OHLCV candles from a CSV file."""
         if not csv_path.exists():
@@ -260,6 +289,8 @@ class MarketDataValidator:
             timeframe=timeframe,
             exchange=exchange,
             source=source or str(csv_path),
+            timestamp_unit=timestamp_unit,
+            naive_timestamp_policy=naive_timestamp_policy,
         )
 
     @classmethod
@@ -271,6 +302,8 @@ class MarketDataValidator:
         timeframe: str,
         exchange: str = "unknown",
         source: str | None = None,
+        timestamp_unit: TimestampUnit = "auto",
+        naive_timestamp_policy: NaiveTimestampPolicy = "utc",
     ) -> MarketDataSeries:
         """Load and validate OHLCV candles from a JSON list or {candles: [...]} file."""
         if not json_path.exists():
@@ -298,6 +331,8 @@ class MarketDataValidator:
             timeframe=timeframe,
             exchange=exchange,
             source=source or str(json_path),
+            timestamp_unit=timestamp_unit,
+            naive_timestamp_policy=naive_timestamp_policy,
         )
 
     @classmethod
@@ -309,16 +344,30 @@ class MarketDataValidator:
         timeframe: str,
         exchange: str = "unknown",
         source: str | None = None,
+        timestamp_unit: TimestampUnit = "auto",
+        naive_timestamp_policy: NaiveTimestampPolicy = "utc",
     ) -> MarketDataSeries:
         """Dispatch to CSV or JSON loader based on file extension."""
         suffix = path.suffix.lower()
         if suffix == ".csv":
             return cls.load_csv(
-                path, asset=asset, timeframe=timeframe, exchange=exchange, source=source
+                path,
+                asset=asset,
+                timeframe=timeframe,
+                exchange=exchange,
+                source=source,
+                timestamp_unit=timestamp_unit,
+                naive_timestamp_policy=naive_timestamp_policy,
             )
         if suffix == ".json":
             return cls.load_json(
-                path, asset=asset, timeframe=timeframe, exchange=exchange, source=source
+                path,
+                asset=asset,
+                timeframe=timeframe,
+                exchange=exchange,
+                source=source,
+                timestamp_unit=timestamp_unit,
+                naive_timestamp_policy=naive_timestamp_policy,
             )
         raise MarketDataValidationError(
             f"Unsupported market data format '{path.suffix}'. Supported: .csv, .json."

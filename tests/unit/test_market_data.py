@@ -11,6 +11,7 @@ from trader_replication.market_data import (
     MarketDataValidationError,
     MarketDataValidator,
     detect_market_data_gaps,
+    timeframe_to_seconds,
 )
 
 
@@ -169,4 +170,37 @@ def test_gap_detection_catches_single_and_multiple_missing_candles() -> None:
     assert len(gaps) == 2
     assert "1 missing 1m" in gaps[0]
     assert "2 missing 1m" in gaps[1]
+
+
+def test_csv_numeric_timestamp_strings_seconds_and_milliseconds(tmp_path: Path) -> None:
+    csv_sec = tmp_path / "sec.csv"
+    csv_sec.write_text(
+        "timestamp,open,high,low,close,volume\n"
+        "1735689600,100,101,99,100,10\n"
+        "1735693200,100,102,99,101,15\n",
+        encoding="utf-8",
+    )
+    s_sec = MarketDataValidator.load_file(csv_sec, asset="BTCUSDT", timeframe="1h")
+    assert s_sec.candles[0].timestamp.year == 2025
+    assert s_sec.candles[0].timestamp.hour == 0
+    assert s_sec.candles[1].timestamp.hour == 1
+
+    csv_ms = tmp_path / "ms.csv"
+    csv_ms.write_text(
+        "timestamp,open,high,low,close,volume\n"
+        "1735689600000,100,101,99,100,10\n"
+        "1735693200000,100,102,99,101,15\n",
+        encoding="utf-8",
+    )
+    s_ms = MarketDataValidator.load_csv(
+        csv_ms, asset="BTCUSDT", timeframe="1h", timestamp_unit="milliseconds"
+    )
+    assert s_ms.candles[0].timestamp == s_sec.candles[0].timestamp
+    assert s_ms.candles[1].timestamp == s_sec.candles[1].timestamp
+
+
+def test_timeframe_distinguishes_1m_from_monthly_1M() -> None:
+    assert timeframe_to_seconds("1m") == 60.0
+    assert timeframe_to_seconds("1M") is None
+
 

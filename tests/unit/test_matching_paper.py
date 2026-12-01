@@ -858,6 +858,20 @@ def test_paper_resume_rejects_incompatible_execution_configs(tmp_path: Path) -> 
             signals=sigs, market_data=series, config=base_cfg, resume_state=legacy_state
         )
 
+    # Resuming with a different exchange must be rejected
+    bybit_series = series.model_copy(update={"exchange": "bybit"})
+    with pytest.raises(PaperTradingError, match="exchange"):
+        PaperTradingEngine().run(
+            signals=sigs, market_data=bybit_series, config=base_cfg, resume_state=state
+        )
+
+    # Legacy state without exchange metadata must be rejected
+    legacy_no_ex = state.model_copy(update={"exchange": None})
+    with pytest.raises(PaperTradingError, match="missing exchange"):
+        PaperTradingEngine().run(
+            signals=sigs, market_data=series, config=base_cfg, resume_state=legacy_no_ex
+        )
+
 
 def test_paper_trading_rejects_mismatched_signal_timeframe() -> None:
     series = _make_series([100.0, 105.0])

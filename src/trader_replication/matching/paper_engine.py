@@ -172,6 +172,16 @@ class PaperTradingEngine:
                     f"Resume state timeframe '{resume_state.timeframe}' "
                     f"does not match market data '{market_data.timeframe}'."
                 )
+            if resume_state.exchange is None:
+                raise PaperTradingError(
+                    "Legacy PaperSessionState is missing exchange metadata; "
+                    "cannot verify market-data identity."
+                )
+            if resume_state.exchange != market_data.exchange:
+                raise PaperTradingError(
+                    f"Resume state exchange '{resume_state.exchange}' "
+                    f"does not match market data '{market_data.exchange}'."
+                )
             if resume_state.strategy_version != config.strategy_version:
                 raise PaperTradingError(
                     f"Resume state strategy_version '{resume_state.strategy_version}' "
@@ -700,6 +710,7 @@ class PaperTradingEngine:
                 session_id=config.session_id,
                 asset=market_data.asset,
                 timeframe=market_data.timeframe,
+                exchange=market_data.exchange,
                 strategy_version=config.strategy_version,
                 config_fingerprint=current_fingerprint,
                 market_type=config.market_type,
