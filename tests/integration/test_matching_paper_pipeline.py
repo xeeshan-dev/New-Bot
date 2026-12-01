@@ -139,18 +139,18 @@ def test_end_to_end_matching_and_paper_trading_pipeline(tmp_path: Path) -> None:
     assert pt_report.total_orders_filled >= 1
     assert (tmp_path / "session_state.json").exists()
 
-    # 6. Video trade matching (reference event aligned to 2025-01-01T02:00:00Z)
-    ref_ts = series.candles[2].timestamp.timestamp()
+    # 6. Video trade matching (video t=7200s = 2h after video_start_market_timestamp)
     ref_events = [
         TradeEvent(
             event_id="ev_entry_1",
             video_id="vid_m8",
-            timestamp_seconds=ref_ts,
+            timestamp_seconds=7200.0,
             event_type="entry_executed",
             asset="BTCUSDT",
             side="long",
             price=105.0,
             context_kind="live_trade",
+            is_live_trade="yes",
             review_status="accepted",
             evidence_ids=["seg_001"],
         )
@@ -158,6 +158,8 @@ def test_end_to_end_matching_and_paper_trading_pipeline(tmp_path: Path) -> None:
     m_cfg = MatchingConfig(
         matching_id="match_m8",
         strategy_version=strat_res.strategy_version,
+        video_start_market_timestamp=series.candles[0].timestamp,
+        target_asset="BTCUSDT",
         tolerances=MatchingTolerances(timestamp_tolerance_seconds=60.0, price_tolerance_pct=1.0),
     )
     m_report = TradeMatchingService().match(

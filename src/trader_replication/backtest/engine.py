@@ -18,7 +18,12 @@ from trader_replication.schemas.backtest import (
     SplitSliceSummary,
     TradeRecord,
 )
-from trader_replication.schemas.strategy import MarketCandle, MarketDataSeries, StrategyRunResult
+from trader_replication.schemas.strategy import (
+    MarketCandle,
+    MarketDataSeries,
+    StrategyRunResult,
+    StrategySignal,
+)
 
 
 class BacktestError(RuntimeError):
@@ -77,15 +82,31 @@ class BacktestEngine:
         equity: float,
         entry_price: float,
         stop_loss_price: float | None,
+        side: str = "long",
     ) -> float:
         sizing = config.sizing
         leverage = sizing.leverage if config.market_type == "perpetual_futures" else 1.0
         if sizing.mode == "fixed_quantity":
             return sizing.fixed_quantity
-        if sizing.mode == "risk_per_trade" and stop_loss_price is not None:
+        if sizing.mode == "risk_per_trade":
+            if stop_loss_price is None:
+                raise BacktestError(
+                    "risk_per_trade sizing requires a valid stop_loss_price."
+                )
+            if side == "long" and stop_loss_price >= entry_price:
+                raise BacktestError(
+                    f"risk_per_trade long stop_loss ({stop_loss_price}) must be "
+                    f"strictly below entry_price ({entry_price})."
+                )
+            if side == "short" and stop_loss_price <= entry_price:
+                raise BacktestError(
+                    f"risk_per_trade short stop_loss ({stop_loss_price}) must be "
+                    f"strictly above entry_price ({entry_price})."
+                )
             risk_per_unit = abs(entry_price - stop_loss_price)
-            if risk_per_unit > 0.0:
-                return (equity * sizing.risk_fraction) / risk_per_unit
+            risk_qty = (equity * sizing.risk_fraction) / risk_per_unit
+            max_qty = (equity * leverage) / entry_price if entry_price > 0.0 else 0.0
+            return min(risk_qty, max_qty)
         notional = equity * sizing.fraction_of_equity * leverage
         return notional / entry_price if entry_price > 0.0 else 0.0
 
@@ -143,6 +164,33 @@ class BacktestEngine:
             raise BacktestError(
                 f"Signal count ({len(signals)}) must match candle count ({len(candles)})."
             )
+        if (
+            strategy_result.asset != "unknown"
+            and strategy_result.asset != market_data.asset
+        ):
+            raise BacktestError(
+                f"Strategy asset '{strategy_result.asset}' does not match "
+                f"market data asset '{market_data.asset}'."
+            )
+        if (
+            strategy_result.timeframe != "unknown"
+            and strategy_result.timeframe != market_data.timeframe
+        ):
+            raise BacktestError(
+                f"Strategy timeframe '{strategy_result.timeframe}' does not match "
+                f"market data timeframe '{market_data.timeframe}'."
+            )
+        for idx, (c, s) in enumerate(zip(candles, signals, strict=True)):
+            if s.timestamp != c.timestamp:
+                raise BacktestError(
+                    f"Signal timestamp mismatch at index {idx}: "
+                    f"{s.timestamp.isoformat()} != {c.timestamp.isoformat()}."
+                )
+            if s.asset != "unknown" and s.asset != market_data.asset:
+                raise BacktestError(
+                    f"Signal asset mismatch at index {idx}: "
+                    f"'{s.asset}' != '{market_data.asset}'."
+                )
 
         warnings: list[str] = []
         if config.market_type == "unknown":
@@ -164,6 +212,110 @@ class BacktestEngine:
                 f"Small dataset ({len(candles)} candles): "
                 "split metrics may have limited sample size."
             )
+
+        trades, equity_curve, sim_warnings = self._simulate_slice(
+            candles=candles,
+            signals=signals,
+            asset=market_data.asset,
+            config=config,
+        )
+        warnings.extend(sim_warnings)
+
+        overall_metrics = compute_performance_metrics(
+            trades=trades,
+            equity_curve=equity_curve,
+            initial_capital=config.initial_capital,
+        )
+
+        # Independent out-of-sample chronological split summaries
+        split_summaries: list[SplitSliceSummary] = []
+        for sp in compute_chronological_splits(candles, config.splits):
+            if sp.count == 0:
+                continue
+            sp_candles = candles[sp.start_idx : sp.end_idx]
+            sp_signals = signals[sp.start_idx : sp.end_idx]
+            sp_start = sp_candles[0].timestamp
+            sp_end = sp_candles[-1].timestamp
+            sp_trades, sp_curve, _ = self._simulate_slice(
+                candles=sp_candles,
+                signals=sp_signals,
+                asset=market_data.asset,
+                config=config,
+            )
+            sp_metrics = compute_performance_metrics(
+                trades=sp_trades,
+                equity_curve=sp_curve,
+                initial_capital=config.initial_capital,
+            )
+            split_summaries.append(
+                SplitSliceSummary(
+                    split_name=sp.name,  # type: ignore[arg-type]
+                    start_timestamp=sp_start,
+                    end_timestamp=sp_end,
+                    candle_count=sp.count,
+                    metrics=sp_metrics,
+                )
+            )
+
+        rule_versions = {
+            m.rule_id: m.rule_version for m in strategy_result.rule_mappings
+        }
+        candles_hash = hashlib.sha1(
+            json.dumps(
+                [c.model_dump(mode="json") for c in candles],
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        cfg_hash = hashlib.sha1(
+            config.model_dump_json().encode("utf-8")
+        ).hexdigest()[:12]
+        run_id = _det_id(
+            "brun",
+            f"{config.backtest_id}:{strategy_result.run_id}:{candles_hash}:{cfg_hash}",
+        )
+        return BacktestReport(
+            run_id=run_id,
+            backtest_config=config,
+            strategy_id=strategy_result.strategy_id,
+            strategy_version=strategy_result.strategy_version,
+            rule_versions=rule_versions,
+            market_metadata={
+                "asset": market_data.asset,
+                "timeframe": market_data.timeframe,
+                "exchange": market_data.exchange,
+                "source": market_data.source,
+                "candle_count": len(candles),
+            },
+            unsupported_rules=strategy_result.unsupported_rules,
+            unresolved_parameters=strategy_result.unresolved_parameters,
+            warnings=warnings,
+            trades=trades,
+            equity_curve=equity_curve,
+            metrics=overall_metrics,
+            split_summaries=split_summaries,
+        )
+
+    def _simulate_slice(
+        self,
+        *,
+        candles: list[MarketCandle],
+        signals: list[StrategySignal],
+        asset: str,
+        config: BacktestRunConfig,
+    ) -> tuple[list[TradeRecord], list[EquityPoint], list[str]]:
+        """Simulate one chronological window independently with fresh capital."""
+        warnings: list[str] = []
+        if len(candles) >= 2:
+            expected_step = (candles[1].timestamp - candles[0].timestamp).total_seconds()
+            if expected_step > 0:
+                for i in range(1, len(candles)):
+                    gap = (candles[i].timestamp - candles[i - 1].timestamp).total_seconds()
+                    if gap > expected_step * 2.5:
+                        warnings.append(
+                            f"Market data gap detected before "
+                            f"{candles[i].timestamp.isoformat()}: "
+                            f"{gap:.0f}s (expected ~{expected_step:.0f}s)."
+                        )
 
         fee_rate = config.costs.fee_bps / 10000.0
         cash = config.initial_capital
@@ -221,7 +373,7 @@ class BacktestEngine:
             trades.append(
                 TradeRecord(
                     trade_id=trade_id,
-                    asset=market_data.asset,
+                    asset=asset,
                     side="long" if active.side == "long" else "short",
                     entry_timestamp=active.entry_timestamp,
                     exit_timestamp=exit_ts,
@@ -278,7 +430,11 @@ class BacktestEngine:
                         spread_bps=config.costs.spread_bps,
                     )
                     qty = self._compute_quantity(
-                        config, cash, entry_fill, pending.stop_loss_price
+                        config,
+                        cash,
+                        entry_fill,
+                        pending.stop_loss_price,
+                        side="long" if is_long else "short",
                     )
                     if qty > 0.0:
                         entry_fee = entry_fill * qty * fee_rate
@@ -355,7 +511,13 @@ class BacktestEngine:
                             slippage_bps=config.costs.slippage_bps,
                             spread_bps=config.costs.spread_bps,
                         )
-                        qty = self._compute_quantity(config, cash, entry_fill, sig.stop_loss_price)
+                        qty = self._compute_quantity(
+                            config,
+                            cash,
+                            entry_fill,
+                            sig.stop_loss_price,
+                            side="long" if is_long else "short",
+                        )
                         if qty > 0.0:
                             entry_fee = entry_fill * qty * fee_rate
                             cash -= entry_fee
@@ -425,7 +587,7 @@ class BacktestEngine:
             trades.append(
                 TradeRecord(
                     trade_id=_det_id("trd", f"{config.backtest_id}:{trade_seq}:open"),
-                    asset=market_data.asset,
+                    asset=asset,
                     side="long" if pos.side == "long" else "short",
                     entry_timestamp=pos.entry_timestamp,
                     exit_timestamp=None,
@@ -446,69 +608,7 @@ class BacktestEngine:
                 )
             )
 
-        overall_metrics = compute_performance_metrics(
-            trades=trades,
-            equity_curve=equity_curve,
-            initial_capital=config.initial_capital,
-        )
-
-        # Chronological split summaries
-        split_summaries: list[SplitSliceSummary] = []
-        for sp in compute_chronological_splits(candles, config.splits):
-            if sp.count == 0:
-                continue
-            sp_start = candles[sp.start_idx].timestamp
-            sp_end = candles[sp.end_idx - 1].timestamp
-            sp_curve = equity_curve[sp.start_idx : sp.end_idx]
-            sp_trades = [
-                t
-                for t in trades
-                if t.entry_timestamp >= sp_start and t.entry_timestamp <= sp_end
-            ]
-            sp_initial = sp_curve[0].equity if sp_curve else config.initial_capital
-            sp_metrics = compute_performance_metrics(
-                trades=sp_trades,
-                equity_curve=sp_curve,
-                initial_capital=max(sp_initial, 1e-9),
-            )
-            split_summaries.append(
-                SplitSliceSummary(
-                    split_name=sp.name,  # type: ignore[arg-type]
-                    start_timestamp=sp_start,
-                    end_timestamp=sp_end,
-                    candle_count=sp.count,
-                    metrics=sp_metrics,
-                )
-            )
-
-        rule_versions = {
-            m.rule_id: m.rule_version for m in strategy_result.rule_mappings
-        }
-        run_id = _det_id(
-            "brun",
-            f"{config.backtest_id}:{strategy_result.run_id}:{len(candles)}:{len(trades)}",
-        )
-        return BacktestReport(
-            run_id=run_id,
-            backtest_config=config,
-            strategy_id=strategy_result.strategy_id,
-            strategy_version=strategy_result.strategy_version,
-            rule_versions=rule_versions,
-            market_metadata={
-                "asset": market_data.asset,
-                "timeframe": market_data.timeframe,
-                "exchange": market_data.exchange,
-                "source": market_data.source,
-                "candle_count": len(candles),
-            },
-            unsupported_rules=strategy_result.unsupported_rules,
-            unresolved_parameters=strategy_result.unresolved_parameters,
-            warnings=warnings,
-            trades=trades,
-            equity_curve=equity_curve,
-            metrics=overall_metrics,
-            split_summaries=split_summaries,
-        )
+        return trades, equity_curve, warnings
 
     @staticmethod
     def save_report(report: BacktestReport, output_dir: Path) -> dict[str, Path]:

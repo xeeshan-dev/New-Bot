@@ -32,6 +32,7 @@ class TranscriptSegment(BaseModel):
     asr_provider: str
     asr_model: str
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    is_untimed: bool = False
     review_status: SegmentReviewStatus = "unreviewed"
 
     @model_validator(mode="after")

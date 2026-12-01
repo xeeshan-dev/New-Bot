@@ -48,6 +48,7 @@ class PaperTradingEngine:
         equity: float,
         entry_price: float,
         stop_loss_price: float | None,
+        side: str = "long",
     ) -> float:
         """Compute order quantity using PositionSizingConfig (parity with BacktestEngine)."""
         sizing = config.sizing
@@ -58,10 +59,25 @@ class PaperTradingEngine:
         )
         if sizing.mode == "fixed_quantity":
             return sizing.fixed_quantity
-        if sizing.mode == "risk_per_trade" and stop_loss_price is not None:
+        if sizing.mode == "risk_per_trade":
+            if stop_loss_price is None:
+                raise PaperTradingError(
+                    "risk_per_trade sizing requires a valid stop_loss_price."
+                )
+            if side == "long" and stop_loss_price >= entry_price:
+                raise PaperTradingError(
+                    f"risk_per_trade long stop_loss ({stop_loss_price}) must be "
+                    f"strictly below entry_price ({entry_price})."
+                )
+            if side == "short" and stop_loss_price <= entry_price:
+                raise PaperTradingError(
+                    f"risk_per_trade short stop_loss ({stop_loss_price}) must be "
+                    f"strictly above entry_price ({entry_price})."
+                )
             risk_per_unit = abs(entry_price - stop_loss_price)
-            if risk_per_unit > 0.0:
-                return (equity * sizing.risk_fraction) / risk_per_unit
+            risk_qty = (equity * sizing.risk_fraction) / risk_per_unit
+            max_qty = (equity * leverage) / entry_price if entry_price > 0.0 else 0.0
+            return min(risk_qty, max_qty)
         notional = equity * sizing.fraction_of_equity * leverage
         return notional / entry_price if entry_price > 0.0 else 0.0
 
@@ -101,6 +117,17 @@ class PaperTradingEngine:
                 f"Signal count ({len(signals)}) must match "
                 f"candle count ({len(candles)})."
             )
+        for idx, (c, s) in enumerate(zip(candles, signals, strict=True)):
+            if s.timestamp != c.timestamp:
+                raise PaperTradingError(
+                    f"Signal timestamp mismatch at index {idx}: "
+                    f"{s.timestamp.isoformat()} != {c.timestamp.isoformat()}."
+                )
+            if s.asset != "unknown" and s.asset != market_data.asset:
+                raise PaperTradingError(
+                    f"Signal asset mismatch at index {idx}: "
+                    f"'{s.asset}' != '{market_data.asset}'."
+                )
 
         if resume_state is not None:
             if resume_state.session_id != config.session_id:
@@ -108,11 +135,44 @@ class PaperTradingEngine:
                     f"Resume state session_id '{resume_state.session_id}' "
                     f"does not match config '{config.session_id}'."
                 )
+            if resume_state.asset != market_data.asset:
+                raise PaperTradingError(
+                    f"Resume state asset '{resume_state.asset}' "
+                    f"does not match market data '{market_data.asset}'."
+                )
+            if resume_state.timeframe != market_data.timeframe:
+                raise PaperTradingError(
+                    f"Resume state timeframe '{resume_state.timeframe}' "
+                    f"does not match market data '{market_data.timeframe}'."
+                )
+            if resume_state.strategy_version != config.strategy_version:
+                raise PaperTradingError(
+                    f"Resume state strategy_version '{resume_state.strategy_version}' "
+                    f"does not match config '{config.strategy_version}'."
+                )
+            if resume_state.market_type != config.market_type:
+                raise PaperTradingError(
+                    f"Resume state market_type '{resume_state.market_type}' "
+                    f"does not match config '{config.market_type}'."
+                )
+            if resume_state.sizing != config.sizing:
+                raise PaperTradingError(
+                    "Resume state sizing does not match current PaperTradingConfig."
+                )
+            if resume_state.partial_exit_fraction != config.partial_exit_fraction:
+                raise PaperTradingError(
+                    "Resume state partial_exit_fraction does not match config."
+                )
             cash = resume_state.cash
             peak_equity = resume_state.peak_equity
             pos: PaperPosition | None = (
                 resume_state.open_position.model_copy(deep=True)
                 if resume_state.open_position is not None
+                else None
+            )
+            pending_signal: StrategySignal | None = (
+                resume_state.pending_signal.model_copy(deep=True)
+                if resume_state.pending_signal is not None
                 else None
             )
             seen_signal_ids: set[str] = set(resume_state.seen_signal_ids)
@@ -153,8 +213,7 @@ class PaperTradingEngine:
             filled_count = 0
             rejected_count = 0
             last_ts = None
-
-        pending_signal: StrategySignal | None = None
+            pending_signal = None
 
         fee_rate = config.fee_bps / 10000.0
         slip_rate = config.slippage_bps / 10000.0
@@ -270,6 +329,14 @@ class PaperTradingEngine:
                 pending_signal = None
 
                 if psig.action == "exit" and pos is not None:
+                    frac = config.partial_exit_fraction
+                    is_partial = frac is not None and pos.quantity > 0.0
+                    close_qty = (
+                        pos.quantity * frac
+                        if (frac is not None and is_partial)
+                        else pos.quantity
+                    )
+                    reason = "partial_exit" if is_partial else "signal_exit"
                     order_seq += 1
                     oid = _det_id(
                         "pord",
@@ -286,25 +353,27 @@ class PaperTradingEngine:
                         submitted_at=psig.timestamp,
                         filled_at=candle.timestamp,
                         fill_price=fill_p,
-                        quantity=pos.quantity,
+                        quantity=close_qty,
                         status="filled",
                     ))
                     rec = _close_position(
                         pos,
                         exit_price_raw=candle.open,
                         exit_ts=candle.timestamp,
-                        reason="signal_exit",
+                        reason=reason,
+                        close_qty=close_qty,
                     )
                     trades.append(rec)
                     filled_count += 1
                     events.append(PaperEvent(
-                        event_kind="order_filled",
+                        event_kind="partial_exit" if is_partial else "order_filled",
                         timestamp=candle.timestamp,
                         description=(
-                            f"Exit filled at {candle.open:.6f}"
+                            f"{reason} filled at {candle.open:.6f}"
                         ),
                     ))
-                    pos = None
+                    if pos.quantity <= 1e-12:
+                        pos = None
 
                 elif psig.action in {
                     "enter_long", "enter_short",
@@ -317,7 +386,7 @@ class PaperTradingEngine:
                         candle.open, is_buy=is_long,
                     )
                     qty = self._compute_quantity(
-                        config, cash, fill_p, psig.stop_loss_price
+                        config, cash, fill_p, psig.stop_loss_price, side=side
                     )
                     if qty <= 0:
                         order_seq += 1
@@ -514,6 +583,16 @@ class PaperTradingEngine:
                                 f"next candle open."
                             ),
                         ))
+                    elif checkpoint_path is not None:
+                        pending_signal = sig
+                        events.append(PaperEvent(
+                            event_kind="order_submitted",
+                            timestamp=sig.timestamp,
+                            description=(
+                                f"Queued {sig.action} at final candle "
+                                "for next resumed candle open."
+                            ),
+                        ))
                     else:
                         warnings.append(
                             f"Signal at final candle "
@@ -563,19 +642,21 @@ class PaperTradingEngine:
         if pos is not None:
             open_trades = 1
             last = candles[-1]
+            raw_entry = (
+                pos.raw_entry_price
+                if pos.raw_entry_price is not None
+                else pos.entry_price
+            )
             if pos.side == "long":
-                gross = (
-                    (last.close - pos.entry_price) * pos.quantity
-                )
+                gross = (last.close - pos.entry_price) * pos.quantity
             else:
-                gross = (
-                    (pos.entry_price - last.close) * pos.quantity
-                )
-            trade_seq += 1
+                gross = (pos.entry_price - last.close) * pos.quantity
+            open_slip = abs(pos.entry_price - raw_entry) * pos.quantity
+            open_net = gross - pos.entry_fee - pos.funding_cost
             trades.append(PaperTradeRecord(
                 trade_id=_det_id(
                     "ptrd",
-                    f"{config.session_id}:{trade_seq}:open",
+                    f"{config.session_id}:{trade_seq + 1}:open",
                 ),
                 asset=market_data.asset,
                 side=pos.side,
@@ -583,8 +664,10 @@ class PaperTradingEngine:
                 entry_price=pos.entry_price,
                 quantity=pos.quantity,
                 gross_pnl=gross,
+                fees=pos.entry_fee,
+                slippage_cost=open_slip,
                 funding_cost=pos.funding_cost,
-                net_pnl=gross - pos.funding_cost,
+                net_pnl=open_net,
                 exit_reason="end_of_data_open",
                 is_open=True,
                 triggered_rule_ids=pos.triggered_rule_ids,
@@ -613,10 +696,15 @@ class PaperTradingEngine:
                 session_id=config.session_id,
                 asset=market_data.asset,
                 timeframe=market_data.timeframe,
+                strategy_version=config.strategy_version,
+                market_type=config.market_type,
+                sizing=config.sizing,
+                partial_exit_fraction=config.partial_exit_fraction,
                 last_processed_timestamp=candles[-1].timestamp,
                 cash=cash,
                 peak_equity=peak_equity,
                 open_position=pos,
+                pending_signal=pending_signal,
                 seen_signal_ids=sorted(seen_signal_ids),
                 order_seq=order_seq,
                 trade_seq=trade_seq,

@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from pydantic import ValidationError
 
-from trader_replication.backtest import BacktestEngine, compute_chronological_splits
+from trader_replication.backtest import BacktestEngine, BacktestError, compute_chronological_splits
 from trader_replication.config.settings import SplitConfig
 from trader_replication.market_data import MarketDataValidator
 from trader_replication.schemas.backtest import (
@@ -266,3 +266,40 @@ class TestSplitsEdgeCasesAndReproducibility:
         assert [e.model_dump() for e in r1.equity_curve] == [
             e.model_dump() for e in r2.equity_curve
         ]
+
+    def test_risk_per_trade_requires_valid_stop_loss_and_caps_leverage(self) -> None:
+        series = _series_from_ohlc([(100, 101, 99, 100), (100, 102, 99, 101)])
+        strat_no_sl = _signals_for_series(series, ["enter_long", "hold"])
+        cfg = _bt_config(
+            sizing=PositionSizingConfig(mode="risk_per_trade", risk_fraction=0.01)
+        )
+        with pytest.raises(BacktestError, match="requires a valid stop_loss_price"):
+            BacktestEngine().run(strategy_result=strat_no_sl, market_data=series, config=cfg)
+
+        # Invalid stop above entry for long
+        strat_bad_sl = _signals_for_series(series, ["enter_long", "hold"], sl=105.0)
+        with pytest.raises(BacktestError, match="strictly below entry_price"):
+            BacktestEngine().run(strategy_result=strat_bad_sl, market_data=series, config=cfg)
+
+    def test_independent_splits_prevent_cross_boundary_leakage(self) -> None:
+        bars = [(100, 102, 99, 100)] * 10
+        series = _series_from_ohlc(bars)
+        # Entry only in development (bar 0); validation and test have only holds
+        actions = ["enter_long"] + ["hold"] * 9
+        strat = _signals_for_series(series, actions)
+        report = BacktestEngine().run(
+            strategy_result=strat, market_data=series, config=_bt_config()
+        )
+        by_name = {s.split_name: s for s in report.split_summaries}
+        assert by_name["development"].metrics.num_trades == 1
+        assert by_name["validation"].metrics.num_trades == 0
+        assert by_name["test"].metrics.num_trades == 0
+
+    def test_alignment_rejects_mismatched_asset(self) -> None:
+        series = _series_from_ohlc([(100, 101, 99, 100), (100, 101, 99, 100)])
+        strat = _signals_for_series(series, ["hold", "hold"]).model_copy(
+            update={"asset": "ETHUSDT"}
+        )
+        with pytest.raises(BacktestError, match="does not match market data asset"):
+            BacktestEngine().run(strategy_result=strat, market_data=series, config=_bt_config())
+

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import Any
 
 from trader_replication.schemas.rules import RuleKnowledgeBase, StrategyRule
@@ -47,7 +48,11 @@ class DeterministicStrategyEngine:
     ) -> dict[str, float | None]:
         """Compute only indicators explicitly required by supported approved rules."""
         closes = [c.close for c in visible_candles]
-        snapshot: dict[str, float | None] = {}
+        prev_candles = visible_candles[:-1] if len(visible_candles) >= 2 else []
+        prev_closes = closes[:-1] if len(closes) >= 2 else []
+        snapshot: dict[str, float | None] = {
+            "prev_close": prev_closes[-1] if prev_closes else None,
+        }
 
         for spec in supported_specs:
             kind = spec.condition_kind
@@ -57,11 +62,21 @@ class DeterministicStrategyEngine:
                 key = f"prior_high_{lb}"
                 if key not in snapshot:
                     snapshot[key] = compute_prior_rolling_high(visible_candles, lb)
+                    snapshot[f"prev_{key}"] = (
+                        compute_prior_rolling_high(prev_candles, lb)
+                        if prev_candles
+                        else None
+                    )
             elif kind in {"breakdown_below_n_low"}:
                 lb = p["lookback_period"]
                 key = f"prior_low_{lb}"
                 if key not in snapshot:
                     snapshot[key] = compute_prior_rolling_low(visible_candles, lb)
+                    snapshot[f"prev_{key}"] = (
+                        compute_prior_rolling_low(prev_candles, lb)
+                        if prev_candles
+                        else None
+                    )
             elif kind in {"ema_crossover_long", "ema_crossover_short"}:
                 fast = p["fast_period"]
                 slow = p["slow_period"]
@@ -69,6 +84,11 @@ class DeterministicStrategyEngine:
                     key = f"ema_{period}"
                     if key not in snapshot:
                         snapshot[key] = compute_ema(closes, period)
+                        snapshot[f"prev_{key}"] = (
+                            compute_ema(prev_closes, period)
+                            if prev_closes
+                            else None
+                        )
             elif kind in {"price_above_sma", "price_below_sma"}:
                 period = p["sma_period"]
                 key = f"sma_{period}"
@@ -104,39 +124,67 @@ class DeterministicStrategyEngine:
         if kind == "breakout_above_n_high":
             key = f"prior_high_{p['lookback_period']}"
             prior_high = indicators.get(key)
+            prev_prior_high = indicators.get(f"prev_{key}")
+            prev_close = indicators.get("prev_close")
             evaluated[key] = prior_high
             if prior_high is None:
                 reason = f"Insufficient history for {key}."
             else:
-                passed = candle.close > prior_high
-                reason = f"close ({candle.close}) {'>' if passed else '<='} {key} ({prior_high})"
+                crossed = (
+                    prev_prior_high is None
+                    or prev_close is None
+                    or prev_close <= prev_prior_high
+                )
+                passed = (candle.close > prior_high) and crossed
+                reason = (
+                    f"close ({candle.close}) > {key} ({prior_high}) "
+                    f"with transition={crossed}"
+                )
         elif kind == "breakdown_below_n_low":
             key = f"prior_low_{p['lookback_period']}"
             prior_low = indicators.get(key)
+            prev_prior_low = indicators.get(f"prev_{key}")
+            prev_close = indicators.get("prev_close")
             evaluated[key] = prior_low
             if prior_low is None:
                 reason = f"Insufficient history for {key}."
             else:
-                passed = candle.close < prior_low
-                reason = f"close ({candle.close}) {'<' if passed else '>='} {key} ({prior_low})"
+                crossed = (
+                    prev_prior_low is None
+                    or prev_close is None
+                    or prev_close >= prev_prior_low
+                )
+                passed = (candle.close < prior_low) and crossed
+                reason = (
+                    f"close ({candle.close}) < {key} ({prior_low}) "
+                    f"with transition={crossed}"
+                )
         elif kind == "ema_crossover_long":
             fk, sk = f"ema_{p['fast_period']}", f"ema_{p['slow_period']}"
             fv, sv = indicators.get(fk), indicators.get(sk)
-            evaluated.update({fk: fv, sk: sv})
-            if fv is None or sv is None:
-                reason = f"Insufficient history for {fk}/{sk}."
+            prev_fv, prev_sv = indicators.get(f"prev_{fk}"), indicators.get(f"prev_{sk}")
+            evaluated.update({fk: fv, sk: sv, f"prev_{fk}": prev_fv, f"prev_{sk}": prev_sv})
+            if fv is None or sv is None or prev_fv is None or prev_sv is None:
+                reason = f"Insufficient history for {fk}/{sk} crossover."
             else:
-                passed = fv > sv
-                reason = f"{fk} ({fv:.4f}) {'>' if passed else '<='} {sk} ({sv:.4f})"
+                passed = (prev_fv <= prev_sv) and (fv > sv)
+                reason = (
+                    f"{fk}/{sk} crossover up: prev=({prev_fv:.4f}<={prev_sv:.4f}), "
+                    f"curr=({fv:.4f}>{sv:.4f}) -> {passed}"
+                )
         elif kind == "ema_crossover_short":
             fk, sk = f"ema_{p['fast_period']}", f"ema_{p['slow_period']}"
             fv, sv = indicators.get(fk), indicators.get(sk)
-            evaluated.update({fk: fv, sk: sv})
-            if fv is None or sv is None:
-                reason = f"Insufficient history for {fk}/{sk}."
+            prev_fv, prev_sv = indicators.get(f"prev_{fk}"), indicators.get(f"prev_{sk}")
+            evaluated.update({fk: fv, sk: sv, f"prev_{fk}": prev_fv, f"prev_{sk}": prev_sv})
+            if fv is None or sv is None or prev_fv is None or prev_sv is None:
+                reason = f"Insufficient history for {fk}/{sk} crossover."
             else:
-                passed = fv < sv
-                reason = f"{fk} ({fv:.4f}) {'<' if passed else '>='} {sk} ({sv:.4f})"
+                passed = (prev_fv >= prev_sv) and (fv < sv)
+                reason = (
+                    f"{fk}/{sk} crossover down: prev=({prev_fv:.4f}>={prev_sv:.4f}), "
+                    f"curr=({fv:.4f}<{sv:.4f}) -> {passed}"
+                )
         elif kind == "price_above_sma":
             sk = f"sma_{p['sma_period']}"
             sv = indicators.get(sk)
@@ -223,6 +271,60 @@ class DeterministicStrategyEngine:
             reason=reason,
         )
 
+    @staticmethod
+    def _evaluate_entry_groups(
+        entry_specs: list[MappedRuleSpec],
+        eval_candle: MarketCandle,
+        indicators: dict[str, float | None],
+    ) -> tuple[bool, list[str], list[str], list[SignalExplanation], list[str]]:
+        """Evaluate entry/setup specs respecting condition_group and group_operator."""
+        if not entry_specs:
+            return False, [], [], [], []
+
+        groups: dict[str, list[MappedRuleSpec]] = {}
+        for spec in entry_specs:
+            groups.setdefault(spec.rule.condition_group, []).append(spec)
+
+        explanations: list[SignalExplanation] = []
+        rejected_reasons: list[str] = []
+        long_hits: list[str] = []
+        short_hits: list[str] = []
+        all_groups_passed = True
+
+        for _group_name in sorted(groups.keys()):
+            g_specs = groups[_group_name]
+            operators = {s.rule.group_operator for s in g_specs}
+            op = "OR" if "OR" in operators and len(operators) == 1 else "AND"
+
+            g_long: list[str] = []
+            g_short: list[str] = []
+            g_failed_reasons: list[str] = []
+            pass_count = 0
+
+            for spec in g_specs:
+                passed, exp = DeterministicStrategyEngine._evaluate_condition(
+                    spec, eval_candle, indicators
+                )
+                explanations.append(exp)
+                if passed:
+                    pass_count += 1
+                    if spec.condition_kind in {"breakdown_below_n_low", "ema_crossover_short"}:
+                        g_short.append(spec.rule.rule_id)
+                    else:
+                        g_long.append(spec.rule.rule_id)
+                else:
+                    g_failed_reasons.append(f"{spec.rule.rule_id}: {exp.reason}")
+
+            group_passed = (pass_count > 0) if op == "OR" else (pass_count == len(g_specs))
+            if group_passed:
+                long_hits.extend(g_long)
+                short_hits.extend(g_short)
+            else:
+                all_groups_passed = False
+                rejected_reasons.extend(g_failed_reasons)
+
+        return all_groups_passed, long_hits, short_hits, explanations, rejected_reasons
+
     def evaluate(
         self,
         *,
@@ -233,6 +335,17 @@ class DeterministicStrategyEngine:
         """Evaluate approved rules chronologically over validated market data."""
         if not rules:
             raise StrategyEngineError("Cannot run strategy engine with zero rules.")
+
+        if config.asset != "unknown" and config.asset != market_data.asset:
+            raise StrategyEngineError(
+                f"StrategyConfig asset '{config.asset}' does not match "
+                f"market_data asset '{market_data.asset}'."
+            )
+        if config.timeframe != "unknown" and config.timeframe != market_data.timeframe:
+            raise StrategyEngineError(
+                f"StrategyConfig timeframe '{config.timeframe}' does not match "
+                f"market_data timeframe '{market_data.timeframe}'."
+            )
 
         mapped_specs = [map_rule(rule, config) for rule in rules]
         rule_mappings = [s.mapping for s in mapped_specs]
@@ -258,9 +371,35 @@ class DeterministicStrategyEngine:
         candles = market_data.candles
 
         for idx in range(len(candles)):
-            # Strict look-ahead prevention: only pass candles[:idx + 1].
-            visible = candles[: idx + 1]
-            candle = visible[-1]
+            current_candle = candles[idx]
+            if config.signal_timing == "candle_open":
+                if idx == 0:
+                    sig_seed = (
+                        f"{config.strategy_id}:{config.strategy_version}:"
+                        f"{current_candle.timestamp.isoformat()}:hold:no_prior"
+                    )
+                    signals.append(
+                        StrategySignal(
+                            signal_id=_det_id("sig", sig_seed),
+                            timestamp=current_candle.timestamp,
+                            asset=market_data.asset,
+                            timeframe=market_data.timeframe,
+                            action="hold",
+                            signal_timing=config.signal_timing,
+                            rejected_reasons=["No prior closed candle available at candle_open."],
+                        )
+                    )
+                    continue
+                # Strict causality at candle_open: only prior closed candles candles[:idx]
+                visible = candles[:idx]
+                eval_candle = visible[-1]
+                entry_price = current_candle.open
+            else:
+                # Strict causality at candle_close: candles[:idx + 1]
+                visible = candles[: idx + 1]
+                eval_candle = visible[-1]
+                entry_price = current_candle.close
+
             indicators = self._compute_required_indicators(visible, supported_specs)
 
             explanations: list[SignalExplanation] = []
@@ -270,7 +409,7 @@ class DeterministicStrategyEngine:
             # 1. Evaluate no_trade / filter gates first
             blocked = False
             for spec in filter_specs:
-                passed, exp = self._evaluate_condition(spec, candle, indicators)
+                passed, exp = self._evaluate_condition(spec, eval_candle, indicators)
                 explanations.append(exp)
                 if not passed:
                     blocked = True
@@ -279,27 +418,22 @@ class DeterministicStrategyEngine:
             # 2. Evaluate exit rules
             exit_triggered = False
             for spec in exit_specs:
-                passed, exp = self._evaluate_condition(spec, candle, indicators)
+                passed, exp = self._evaluate_condition(spec, eval_candle, indicators)
                 explanations.append(exp)
                 if passed:
                     exit_triggered = True
                     triggered_ids.append(spec.rule.rule_id)
 
-            # 3. Evaluate entry/setup rules
-            entry_long_hits: list[str] = []
-            entry_short_hits: list[str] = []
-            entry_all_passed = bool(entry_specs)
-            for spec in entry_specs:
-                passed, exp = self._evaluate_condition(spec, candle, indicators)
-                explanations.append(exp)
-                if passed:
-                    if spec.condition_kind in {"breakdown_below_n_low", "ema_crossover_short"}:
-                        entry_short_hits.append(spec.rule.rule_id)
-                    else:
-                        entry_long_hits.append(spec.rule.rule_id)
-                else:
-                    entry_all_passed = False
-                    rejected_reasons.append(f"{spec.rule.rule_id}: {exp.reason}")
+            # 3. Evaluate entry/setup rules with explicit group AND/OR semantics
+            (
+                entry_all_passed,
+                entry_long_hits,
+                entry_short_hits,
+                entry_exps,
+                entry_rej,
+            ) = self._evaluate_entry_groups(entry_specs, eval_candle, indicators)
+            explanations.extend(entry_exps)
+            rejected_reasons.extend(entry_rej)
 
             action: SignalAction = "hold"
             if blocked:
@@ -319,7 +453,6 @@ class DeterministicStrategyEngine:
             # 4. Compute SL/TP prices only from approved SL/TP rules
             sl_price: float | None = None
             tp_price: float | None = None
-            entry_price = candle.close if config.signal_timing == "candle_close" else candle.open
 
             if action in {"enter_long", "enter_short"}:
                 for spec in sl_specs:
@@ -397,13 +530,14 @@ class DeterministicStrategyEngine:
                 if s.rule.rule_id in triggered_ids
             }
             sig_seed = (
-                f"{config.strategy_id}:{config.strategy_version}:{candle.timestamp.isoformat()}:"
+                f"{config.strategy_id}:{config.strategy_version}:"
+                f"{current_candle.timestamp.isoformat()}:"
                 f"{action}:{','.join(sorted(triggered_ids))}"
             )
             signals.append(
                 StrategySignal(
                     signal_id=_det_id("sig", sig_seed),
-                    timestamp=candle.timestamp,
+                    timestamp=current_candle.timestamp,
                     asset=market_data.asset,
                     timeframe=market_data.timeframe,
                     action=action,
@@ -419,10 +553,23 @@ class DeterministicStrategyEngine:
                 )
             )
 
-        run_seed = (
-            f"{config.strategy_id}:{config.strategy_version}:{market_data.asset}:"
-            f"{market_data.timeframe}:{len(candles)}:{len(supported_specs)}"
-        )
+        data_hash = hashlib.sha1(
+            json.dumps(
+                [c.model_dump(mode="json") for c in candles],
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        rules_hash = hashlib.sha1(
+            json.dumps(
+                [r.model_dump(mode="json") for r in rules],
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        cfg_hash = hashlib.sha1(
+            config.model_dump_json().encode("utf-8")
+        ).hexdigest()[:12]
+        run_seed = f"{data_hash}:{rules_hash}:{cfg_hash}"
+
         return StrategyRunResult(
             run_id=_det_id("srun", run_seed),
             strategy_id=config.strategy_id,

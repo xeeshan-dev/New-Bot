@@ -490,8 +490,24 @@ class TestRuleReviewService:
         kb = RuleReviewService.upsert_reviewed_record(kb, rec1)
         assert len(kb.reviewed_rules) == 1
 
-        # Update the same rule
-        rule2 = rule1.model_copy(update={"rule_text": "Updated"})
+        # Overwriting an approved rule with the same version must be rejected
+        rule2_same_ver = rule1.model_copy(update={"rule_text": "Updated"})
+        rec2_same = ReviewedRuleRecord(
+            original_candidate_id=rule1.rule_id,
+            rule=rule2_same_ver,
+            decision=RuleReviewDecision(
+                decision_id="d2",
+                rule_id=rule1.rule_id,
+                video_id="vid_test123",
+                decision="corrected",
+                reviewer="a1",
+            ),
+        )
+        with pytest.raises(RuleReviewError, match="without creating a new version"):
+            RuleReviewService.upsert_reviewed_record(kb, rec2_same)
+
+        # Bumping the version preserves history automatically
+        rule2 = rule1.model_copy(update={"rule_text": "Updated", "version": "0.2.0"})
         rec2 = ReviewedRuleRecord(
             original_candidate_id=rule1.rule_id,
             rule=rule2,
@@ -506,6 +522,7 @@ class TestRuleReviewService:
         kb = RuleReviewService.upsert_reviewed_record(kb, rec2)
         assert len(kb.reviewed_rules) == 1
         assert kb.reviewed_rules[0].rule.rule_text == "Updated"
+        assert len(kb.rule_versions) == 2
 
 
 # ---------------------------------------------------------------------------

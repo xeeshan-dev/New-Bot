@@ -154,6 +154,8 @@ class DiscrepancyReporter:
                 non_equiv.append("spread_bps")
             if bt_cfg.initial_capital != pt_cfg.initial_capital:
                 non_equiv.append("initial_capital")
+            if bt_cfg.partial_exit_fraction != pt_cfg.partial_exit_fraction:
+                non_equiv.append("partial_exit_fraction")
             if bt_cfg.execution_timing != "next_candle_open":
                 non_equiv.append(f"execution_timing={bt_cfg.execution_timing}")
             if non_equiv:

@@ -68,6 +68,7 @@ class RuleReviewService:
         reviewer: str,
         corrections: dict[str, Any] | None = None,
         rationale: str = "",
+        valid_evidence_ids: set[str] | None = None,
     ) -> ReviewedRuleRecord:
         """Apply a human review decision without mutating the original candidate."""
         if not reviewer.strip():
@@ -106,6 +107,38 @@ class RuleReviewService:
         except ValidationError as exc:
             raise RuleReviewError(f"Invalid corrections for StrategyRule: {exc}") from exc
 
+        if decision in {"approved", "corrected"}:
+            if reviewed_rule.source_kind == "inferred_hypothesis":
+                raise RuleReviewError(
+                    "Inferred hypotheses cannot be approved as deterministic rules; "
+                    "keep as unreviewed/rejected or attach source-supported evidence."
+                )
+            if not reviewed_rule.evidence_items:
+                raise RuleReviewError(
+                    f"Cannot approve rule '{reviewed_rule.rule_id}': "
+                    "at least one RuleEvidence item is required."
+                )
+            mismatched_vids = [
+                ev.video_id
+                for ev in reviewed_rule.evidence_items
+                if ev.video_id != video_id
+            ]
+            if mismatched_vids:
+                raise RuleReviewError(
+                    f"Evidence video_id mismatch on rule '{reviewed_rule.rule_id}': "
+                    f"expected '{video_id}', got {mismatched_vids}."
+                )
+            if valid_evidence_ids is not None:
+                missing_ids = [
+                    ev.evidence_id
+                    for ev in reviewed_rule.evidence_items
+                    if ev.evidence_id not in valid_evidence_ids
+                ]
+                if missing_ids:
+                    raise RuleReviewError(
+                        f"Evidence ID(s) not found in stored source records: {missing_ids}"
+                    )
+
         dec_seed = f"{video_id}:{candidate.rule_id}:{decision}:{reviewer}"
         decision_id = "rdec_" + hashlib.sha1(dec_seed.encode("utf-8")).hexdigest()[:12]
         review_record = RuleReviewDecision(
@@ -130,7 +163,21 @@ class RuleReviewService:
         kb: RuleKnowledgeBase,
         record: ReviewedRuleRecord,
     ) -> RuleKnowledgeBase:
-        """Insert or replace a reviewed rule and keep sorted order."""
+        """Insert or replace a reviewed rule, enforcing immutable approved versions."""
+        existing_rule = next(
+            (r for r in kb.rules if r.rule_id == record.rule.rule_id), None
+        )
+        if (
+            existing_rule is not None
+            and existing_rule.review_status in {"approved", "corrected"}
+            and existing_rule.version == record.rule.version
+            and existing_rule != record.rule
+        ):
+            raise RuleReviewError(
+                f"Cannot overwrite already-approved rule '{record.rule.rule_id}' "
+                f"v{existing_rule.version} without creating a new version."
+            )
+
         remaining = [
             r
             for r in kb.reviewed_rules
@@ -144,7 +191,30 @@ class RuleReviewService:
         rules.append(record.rule)
         rules.sort(key=lambda r: (r.category, r.rule_id))
 
-        return kb.model_copy(update={"reviewed_rules": remaining, "rules": rules})
+        versions = list(kb.rule_versions)
+        already_recorded = any(
+            v.rule_id == record.rule.rule_id and v.version == record.rule.version
+            for v in versions
+        )
+        if not already_recorded:
+            versions.append(
+                RuleReviewService.create_version(
+                    record.rule,
+                    previous_version=existing_rule.version if existing_rule else None,
+                    change_description=(
+                        f"Upserted {record.decision.decision} by "
+                        f"{record.decision.reviewer}"
+                    ),
+                )
+            )
+
+        return kb.model_copy(
+            update={
+                "reviewed_rules": remaining,
+                "rules": rules,
+                "rule_versions": versions,
+            }
+        )
 
     @staticmethod
     def create_version(

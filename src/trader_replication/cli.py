@@ -1910,6 +1910,13 @@ def match_trades_cmd(
             help="Price tolerance in percent.",
         ),
     ] = 1.0,
+    video_start_ts: Annotated[
+        str | None,
+        typer.Option(
+            "--video-start-ts",
+            help="ISO-8601 UTC market timestamp corresponding to video t=0.0s.",
+        ),
+    ] = None,
     output: Annotated[
         Path | None,
         typer.Option(
@@ -1973,9 +1980,21 @@ def match_trades_cmd(
         signals_path.read_text(encoding="utf-8"),
     )
 
+    from datetime import datetime
+
+    parsed_anchor: datetime | None = None
+    if video_start_ts is not None:
+        try:
+            parsed_anchor = datetime.fromisoformat(video_start_ts.replace("Z", "+00:00"))
+        except ValueError as exc:
+            typer.secho(f"Invalid --video-start-ts: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=2) from exc
+
     mcfg = MatchingConfig(
         matching_id=f"match_{video_id}",
         strategy_version=strat_result.strategy_version,
+        video_start_market_timestamp=parsed_anchor,
+        target_asset=strat_result.asset,
         tolerances=MatchingTolerances(
             timestamp_tolerance_seconds=timestamp_tol,
             price_tolerance_pct=price_tol,

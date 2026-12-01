@@ -135,6 +135,8 @@ class OpenAITranscriber(Transcriber):
                     asr_provider=self.provider_name,
                     asr_model=self.model_name,
                     confidence=None,
+                    is_untimed=True,
+                    review_status="unreviewed",
                 )
             ]
 

@@ -291,3 +291,98 @@ class TestLookaheadAndReproducibility:
 
         assert run1.run_id == run2.run_id
         assert [s.model_dump() for s in run1.signals] == [s.model_dump() for s in run2.signals]
+
+    def test_ema_crossover_fires_only_on_crossing_bar(self) -> None:
+        rule = _approved_rule(
+            "entry.ema.cross",
+            "entry",
+            "EMA crossover long",
+            conditions=[
+                RuleCondition(
+                    condition_text="fast",
+                    parameter_name="fast_period",
+                    parameter_value="2",
+                ),
+                RuleCondition(
+                    condition_text="slow",
+                    parameter_name="slow_period",
+                    parameter_value="4",
+                ),
+            ],
+        )
+        # Drops first so fast <= slow, then rises sharply at idx 4 and stays above at idx 5, 6
+        series = _make_series([100.0, 98.0, 96.0, 95.0, 110.0, 112.0, 114.0])
+        res = DeterministicStrategyEngine().evaluate(
+            rules=[rule], market_data=series, config=_config()
+        )
+        actions = [s.action for s in res.signals]
+        assert actions.count("enter_long") == 1
+        assert actions[4] == "enter_long"
+        assert actions[5] == "hold"
+
+    def test_or_entry_group_triggers_when_either_rule_passes(self) -> None:
+        rule_a = _approved_rule(
+            "entry.rsi.or",
+            "entry",
+            "RSI below 30",
+            conditions=[
+                RuleCondition(
+                    condition_text="rsi_p",
+                    parameter_name="rsi_period",
+                    parameter_value="3",
+                ),
+                RuleCondition(
+                    condition_text="rsi_t",
+                    parameter_name="rsi_threshold",
+                    parameter_value="30",
+                ),
+            ],
+        ).model_copy(update={"condition_group": "triggers", "group_operator": "OR"})
+        rule_b = _approved_rule(
+            "entry.brk.or",
+            "entry",
+            "Breakout",
+            conditions=[
+                RuleCondition(
+                    condition_text="lb",
+                    parameter_name="lookback_period",
+                    parameter_value="2",
+                ),
+            ],
+        ).model_copy(update={"condition_group": "triggers", "group_operator": "OR"})
+        series = _make_series([100.0, 101.0, 105.0])
+        res = DeterministicStrategyEngine().evaluate(
+            rules=[rule_a, rule_b], market_data=series, config=_config()
+        )
+        assert res.signals[2].action == "enter_long"
+
+    def test_candle_open_timing_ignores_current_candle_hlc(self) -> None:
+        rule = _approved_rule(
+            "entry.brk.open",
+            "entry",
+            "Breakout",
+            conditions=[
+                RuleCondition(
+                    condition_text="lb",
+                    parameter_name="lookback_period",
+                    parameter_value="2",
+                ),
+            ],
+        )
+        s_base = _make_series([100.0, 101.0, 105.0, 106.0])
+        s_mut = _make_series([100.0, 101.0, 105.0, 106.0])
+        # Mutate current candle (idx 3) high/low/close drastically
+        s_mut.candles[3] = s_mut.candles[3].model_copy(
+            update={"high": 9999.0, "low": 1.0, "close": 50.0}
+        )
+        cfg = _config().model_copy(update={"signal_timing": "candle_open"})
+        r_base = DeterministicStrategyEngine().evaluate(
+            rules=[rule], market_data=s_base, config=cfg
+        )
+        r_mut = DeterministicStrategyEngine().evaluate(
+            rules=[rule], market_data=s_mut, config=cfg
+        )
+        assert r_base.signals[0].action == "hold"
+        assert r_base.signals[3].action == r_mut.signals[3].action
+        assert r_base.signals[3].price == r_mut.signals[3].price
+

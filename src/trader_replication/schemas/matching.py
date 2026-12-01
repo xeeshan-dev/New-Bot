@@ -18,6 +18,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from trader_replication.schemas.backtest import PositionSizingConfig
+from trader_replication.schemas.strategy import StrategySignal
 
 
 def _utc_now() -> datetime:
@@ -51,6 +52,21 @@ class MatchingConfig(BaseModel):
 
     matching_id: str
     strategy_version: str
+    video_start_market_timestamp: datetime | None = Field(
+        default=None,
+        description=(
+            "Explicit market UTC timestamp corresponding to video t=0.0s. "
+            "Required to convert video-relative timestamps to market time."
+        ),
+    )
+    target_asset: str | None = Field(
+        default=None,
+        description="Optional expected asset/symbol for matching.",
+    )
+    eligible_event_types: list[str] = Field(
+        default_factory=lambda: ["entry_executed"],
+        description="Event types eligible for entry signal matching.",
+    )
     tolerances: MatchingTolerances = Field(
         default_factory=MatchingTolerances,
     )
@@ -174,6 +190,7 @@ class PaperTradingConfig(BaseModel):
     sizing: PositionSizingConfig = Field(
         default_factory=PositionSizingConfig,
     )
+    partial_exit_fraction: float | None = Field(default=None, gt=0.0, lt=1.0)
     allow_duplicate_signals: bool = False
     live_trading_enabled: bool = False
     strategy_version: str = "unknown"
@@ -293,10 +310,15 @@ class PaperSessionState(BaseModel):
     session_id: str
     asset: str
     timeframe: str
+    strategy_version: str = "unknown"
+    market_type: Literal["spot", "perpetual_futures", "unknown"] = "unknown"
+    sizing: PositionSizingConfig = Field(default_factory=PositionSizingConfig)
+    partial_exit_fraction: float | None = None
     last_processed_timestamp: datetime | None = None
     cash: float
     peak_equity: float
     open_position: PaperPosition | None = None
+    pending_signal: StrategySignal | None = None
     seen_signal_ids: list[str] = Field(default_factory=list)
     order_seq: int = Field(default=0, ge=0)
     trade_seq: int = Field(default=0, ge=0)

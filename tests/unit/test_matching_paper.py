@@ -35,19 +35,23 @@ from trader_replication.schemas.strategy import (
     StrategySignal,
 )
 
+_ANCHOR = datetime(2025, 1, 1, tzinfo=UTC)
+
 
 def _ts(offset_seconds: float) -> datetime:
-    return datetime.fromtimestamp(offset_seconds, tz=UTC)
+    return _ANCHOR + timedelta(seconds=offset_seconds)
 
 
 def _make_event(
     event_id: str,
     *,
     ts_sec: float = 1000.0,
+    asset: str = "BTCUSDT",
     side: str = "long",
     price: float | None = 100.0,
     review_status: str = "accepted",
     context_kind: str = "live_trade",
+    is_live_trade: str = "yes",
     event_type: str = "entry_executed",
     stop_loss: float | None = None,
     take_profit: float | None = None,
@@ -57,12 +61,13 @@ def _make_event(
         video_id="vid_001",
         timestamp_seconds=ts_sec,
         event_type=event_type,  # type: ignore[arg-type]
-        asset="BTCUSDT",
+        asset=asset,
         side=side,  # type: ignore[arg-type]
         price=price,
         stop_loss=stop_loss,
         take_profit=take_profit,
         context_kind=context_kind,  # type: ignore[arg-type]
+        is_live_trade=is_live_trade,  # type: ignore[arg-type]
         review_status=review_status,  # type: ignore[arg-type]
         evidence_ids=[f"ev_{event_id}"],
     )
@@ -146,6 +151,7 @@ def test_matching_classifications_matched_missed_extra_unmatchable() -> None:
     cfg = MatchingConfig(
         matching_id="m_test",
         strategy_version="0.1.0",
+        video_start_market_timestamp=_ANCHOR,
         tolerances=MatchingTolerances(
             timestamp_tolerance_seconds=120.0,
             price_tolerance_pct=1.0,
@@ -181,6 +187,7 @@ def test_matching_one_to_one_prevents_duplicate_signal_use() -> None:
     cfg = MatchingConfig(
         matching_id="m_1to1",
         strategy_version="0.1.0",
+        video_start_market_timestamp=_ANCHOR,
         tolerances=MatchingTolerances(timestamp_tolerance_seconds=60.0),
     )
     report = TradeMatchingService().match(
@@ -204,6 +211,7 @@ def test_matching_tolerance_boundaries_and_ambiguous_events() -> None:
     cfg = MatchingConfig(
         matching_id="m_tol",
         strategy_version="0.1.0",
+        video_start_market_timestamp=_ANCHOR,
         tolerances=MatchingTolerances(
             timestamp_tolerance_seconds=60.0,
             price_tolerance_pct=1.0,
@@ -415,6 +423,7 @@ def test_matching_order_independence_and_competing_overlaps() -> None:
     cfg = MatchingConfig(
         matching_id="m_order",
         strategy_version="0.1.0",
+        video_start_market_timestamp=_ANCHOR,
         tolerances=MatchingTolerances(timestamp_tolerance_seconds=100.0),
     )
     r_fwd = TradeMatchingService().match(
@@ -621,4 +630,112 @@ def test_paper_trading_resume_idempotency(tmp_path: Path) -> None:
     assert r_a.final_equity == pytest.approx(r_b.final_equity)
     assert len(r_a.orders) == len(r_b.orders) == 1
     assert len(r_a.portfolio_snapshots) == len(r_b.portfolio_snapshots) == 3
+
+
+def test_matching_max_cardinality_bipartite_and_eligibility() -> None:
+    # Event A (t=1000s) can match s1 (t=1005s, err=5s) or s2 (t=1060s, err=60s).
+    # Event B (t=1015s) can match ONLY s1 (err=10s; |1060-1015|=45s > tol=40s? Let's use tol=65s:
+    # A=1000, B=1030; s1=1010, s2=1060 with tol=60s ->
+    # |A-s1|=10, |A-s2|=60; |B-s1|=20, |B-s2|=30 -> wait: make B=960, s1=1010, s2=1060, tol=65s:
+    # B(960) can ONLY match s1(1010, err=50s <= 65s); |B-s2|=100s > 65s!
+    # A(1000) can match s1(1010, err=10s) OR s2(1060, err=60s).
+    # Greedy picks A->s1 leaving B unmatched (1 match); max-card picks B->s1 and A->s2 (2 matches)!
+    e_a = _make_event("e_a", ts_sec=1000.0, side="long")
+    e_b = _make_event("e_b", ts_sec=960.0, side="long")
+    e_sl = _make_event("e_sl", ts_sec=1000.0, event_type="stop_loss_set", side="long")
+    e_unc_ctx = _make_event("e_unc_ctx", ts_sec=1000.0, context_kind="uncertain")
+    e_not_live = _make_event("e_not_live", ts_sec=1000.0, is_live_trade="uncertain")
+    e_other_asset = _make_event("e_other", ts_sec=1000.0, asset="ETHUSDT")
+
+    s1 = _make_signal("s1", ts_sec=1010.0, action="enter_long")
+    s2 = _make_signal("s2", ts_sec=1060.0, action="enter_long")
+    s_exit = _make_signal("s_exit", ts_sec=1000.0, action="exit")
+
+    cfg = MatchingConfig(
+        matching_id="m_bipartite",
+        strategy_version="0.1.0",
+        video_start_market_timestamp=_ANCHOR,
+        target_asset="BTCUSDT",
+        tolerances=MatchingTolerances(timestamp_tolerance_seconds=65.0),
+    )
+    report = TradeMatchingService().match(
+        reference_events=[e_a, e_b, e_sl, e_unc_ctx, e_not_live, e_other_asset],
+        strategy_signals=[s1, s2, s_exit],
+        config=cfg,
+    )
+    assert report.matched_count == 2
+    assert report.unmatchable_count == 4
+    by_id = {r.event_id: r for r in report.match_results}
+    assert by_id["e_b"].signal_id == "s1"
+    assert by_id["e_a"].signal_id == "s2"
+
+
+def test_matching_without_anchor_marks_all_unmatchable() -> None:
+    events = [_make_event("e1", ts_sec=300.0)]
+    signals = [_make_signal("s1", ts_sec=300.0)]
+    cfg = MatchingConfig(matching_id="m_no_anchor", strategy_version="0.1.0")
+    report = TradeMatchingService().match(
+        reference_events=events, strategy_signals=signals, config=cfg
+    )
+    assert report.matched_count == 0
+    assert report.unmatchable_count == 1
+    assert report.warnings
+
+
+def test_paper_trading_pending_signal_across_resume_and_open_costs(tmp_path: Path) -> None:
+    series = _make_series([100.0, 105.0, 110.0])
+    signals = [
+        StrategySignal(
+            signal_id="sig_hold_0",
+            timestamp=series.candles[0].timestamp,
+            asset="BTCUSDT",
+            timeframe="15m",
+            action="hold",
+        ),
+        StrategySignal(
+            signal_id="sig_entry_1",
+            timestamp=series.candles[1].timestamp,
+            asset="BTCUSDT",
+            timeframe="15m",
+            action="enter_long",
+        ),
+        StrategySignal(
+            signal_id="sig_hold_2",
+            timestamp=series.candles[2].timestamp,
+            asset="BTCUSDT",
+            timeframe="15m",
+            action="hold",
+        ),
+    ]
+    cfg = PaperTradingConfig(
+        session_id="pt_pending",
+        initial_capital=10000.0,
+        fee_bps=10.0,
+        slippage_bps=5.0,
+    )
+    ckpt = tmp_path / "pending_state.json"
+
+    # Part 1 ends on candle 1 which emits enter_long -> saved as pending_signal
+    part1 = MarketDataSeries(asset="BTCUSDT", timeframe="15m", candles=series.candles[:2])
+    PaperTradingEngine().run(
+        signals=signals[:2], market_data=part1, config=cfg, checkpoint_path=ckpt
+    )
+    state = PaperTradingEngine.load_state(ckpt)
+    assert state.pending_signal is not None
+    assert state.pending_signal.signal_id == "sig_entry_1"
+
+    # Part 2 resumes on full series -> candle 2 open fills pending_signal!
+    r2 = PaperTradingEngine().run(
+        signals=signals, market_data=series, config=cfg, resume_state=state
+    )
+    assert r2.total_orders_filled == 1
+    assert r2.num_open_trades == 1
+    open_trade = r2.trades[0]
+    assert open_trade.is_open is True
+    assert open_trade.fees > 0.0
+    assert open_trade.slippage_cost > 0.0
+    assert open_trade.net_pnl == pytest.approx(
+        open_trade.gross_pnl - open_trade.fees - open_trade.funding_cost
+    )
+
 

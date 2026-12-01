@@ -100,6 +100,8 @@ class StrategyRule(BaseModel):
     rule_id: str
     version: str = "0.1.0"
     category: RuleCategory
+    condition_group: str = "default"
+    group_operator: Literal["AND", "OR"] = "AND"
     rule_text: str
     conditions: list[RuleCondition] = Field(default_factory=list)
     evidence_items: list[RuleEvidence] = Field(default_factory=list)
