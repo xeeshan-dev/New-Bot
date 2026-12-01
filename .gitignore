@@ -1,0 +1,68 @@
+# Byte-compiled / Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.installed.cfg
+*.egg
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Testing & tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Environment variables & credentials (never commit secrets)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*.json
+*service-account*.json
+
+# Raw, interim, processed, and market data (keep directory placeholders only)
+data/raw/*
+!data/raw/.gitkeep
+data/interim/*
+!data/interim/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+data/market/*
+!data/market/.gitkeep
+
+# Generated artifacts & databases
+artifacts/reports/*
+!artifacts/reports/.gitkeep
+artifacts/model_evaluations/*
+!artifacts/model_evaluations/.gitkeep
+*.sqlite
+*.sqlite3
+*.db
+*.log
+
+# Media binaries
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.wav
+*.mp3
+*.m4a
+*.flac
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

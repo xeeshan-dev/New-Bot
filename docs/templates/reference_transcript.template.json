@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "video_id": "vid_REPLACE_WITH_VIDEO_ID",
+  "audio_path": "data/interim/vid_REPLACE_WITH_VIDEO_ID/audio_16k_mono.wav",
+  "audio_sha256": null,
+  "annotator": "REPLACE_WITH_ANNOTATOR_NAME",
+  "language_notes": "Urdu / Urdu-English code-mixed trading clip",
+  "annotation_status": "template",
+  "segments": [
+    {
+      "segment_id": "ref_00001",
+      "start_seconds": 0.0,
+      "end_seconds": 0.0,
+      "text": "",
+      "speaker": "trader",
+      "language_tags": ["ur", "en"],
+      "critical_terms": [],
+      "numbers": [],
+      "has_negation": null,
+      "notes": "Transcribe verbatim; preserve English trading terms, numbers, and Urdu/English negations."
+    }
+  ]
+}

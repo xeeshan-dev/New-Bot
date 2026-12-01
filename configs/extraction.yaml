@@ -1,0 +1,16 @@
+ocr:
+  provider: rapidocr_onnx
+  device: cpu
+
+vision_llm:
+  provider: null
+  model: null
+  enabled: false
+
+alignment:
+  tolerance_seconds: 2.0
+
+review:
+  mode: cli_json
+  preserve_original_outputs: true
+  require_human_approval_for_rules: true

@@ -1,0 +1,7 @@
+domain: cryptocurrency
+provider: configurable
+exchange: unknown
+market_type: unknown
+symbols: []
+timezone: UTC
+verify_from_videos_before_backtest: true

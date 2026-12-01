@@ -1,0 +1,10 @@
+live_trading_enabled: false
+require_approved_strategy_only: true
+prevent_lookahead: true
+conservative_intrabar_ordering: true
+
+splits:
+  method: chronological
+  development_ratio: 0.50
+  validation_ratio: 0.25
+  test_ratio: 0.25

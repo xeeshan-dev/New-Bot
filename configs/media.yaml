@@ -1,0 +1,28 @@
+ffmpeg_bin: ffmpeg
+ffprobe_bin: ffprobe
+
+audio:
+  sample_rate_hz: 16000
+  channels: 1
+  format: wav
+  codec: pcm_s16le
+  preserve_original_audio: true
+
+frames:
+  interval_seconds: 5.0
+  image_format: jpg
+  quality: 2
+
+# Dense sampling windows – uncomment and populate to extract frames more
+# frequently around specific timestamps of interest (e.g. trade entries).
+# Each entry must have start_seconds < end_seconds; interval_seconds defaults
+# to 1.0 s inside the window.
+#
+# dense_windows:
+#   - start_seconds: 60.0
+#     end_seconds: 90.0
+#     interval_seconds: 1.0
+dense_windows: []
+
+acquisition:
+  allow_yt_dlp: false

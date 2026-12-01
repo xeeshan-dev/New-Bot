@@ -1,0 +1,20 @@
+project_name: trader-replication
+environment: research
+research_domain: cryptocurrency
+live_trading_enabled: false
+review_mode: cli_json
+
+paths:
+  data_dir: data
+  raw_dir: data/raw
+  interim_dir: data/interim
+  processed_dir: data/processed
+  market_dir: data/market
+  artifacts_dir: artifacts
+  reports_dir: artifacts/reports
+  evaluations_dir: artifacts/model_evaluations
+  catalog_db: data/processed/catalog.sqlite
+
+logging:
+  level: INFO
+  format: json

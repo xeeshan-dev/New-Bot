@@ -1,0 +1,68 @@
+primary_provider: whisper_cloud
+comparison_providers:
+  - google_cloud_stt
+  - whisper_cloud
+
+local_fallback:
+  provider: faster_whisper
+  model_size: small
+  compute_type: int8
+  device: cpu
+  enabled: false
+
+openai:
+  model: whisper-1
+  response_format: verbose_json
+  temperature: 0.0
+  timeout_seconds: 120.0
+
+google_cloud_stt:
+  model: latest_long
+  language_code: ur-PK
+  alternative_language_codes:
+    - en-US
+  sample_rate_hertz: 16000
+  audio_channel_count: 1
+  encoding: LINEAR16
+  enable_word_time_offsets: true
+  enable_automatic_punctuation: true
+  timeout_seconds: 120.0
+
+evaluation:
+  timestamp_iou_threshold: 0.3
+  critical_terms:
+    - stop loss
+    - sl
+    - take profit
+    - tp
+    - entry
+    - exit
+    - long
+    - short
+    - breakout
+    - breakdown
+    - support
+    - resistance
+    - trendline
+    - liquidity
+    - leverage
+    - spot
+    - futures
+    - risk
+    - reward
+    - target
+    - invalidation
+    - candle
+    - close
+    - retest
+    - volume
+    - ema
+    - rsi
+    - vwap
+
+languages:
+  - ur
+  - en
+
+preserve_raw_transcript: true
+separate_normalization: true
