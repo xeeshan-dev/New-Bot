@@ -195,8 +195,23 @@ def test_csv_numeric_timestamp_strings_seconds_and_milliseconds(tmp_path: Path) 
     s_ms = MarketDataValidator.load_csv(
         csv_ms, asset="BTCUSDT", timeframe="1h", timestamp_unit="milliseconds"
     )
+    s_ms_auto = MarketDataValidator.load_file(
+        csv_ms, asset="BTCUSDT", timeframe="1h", timestamp_unit="auto"
+    )
     assert s_ms.candles[0].timestamp == s_sec.candles[0].timestamp
     assert s_ms.candles[1].timestamp == s_sec.candles[1].timestamp
+    assert s_ms_auto.candles[0].timestamp == s_sec.candles[0].timestamp
+    assert s_ms_auto.candles[1].timestamp == s_sec.candles[1].timestamp
+
+    json_ms = tmp_path / "ms.json"
+    json_ms.write_text(
+        '[{"timestamp":"1735689600000","open":100,"high":101,"low":99,"close":100,"volume":10},'
+        '{"timestamp":"1735693200000","open":100,"high":102,"low":99,"close":101,"volume":15}]',
+        encoding="utf-8",
+    )
+    s_json = MarketDataValidator.load_json(json_ms, asset="BTCUSDT", timeframe="1h")
+    assert s_json.candles[0].timestamp == s_sec.candles[0].timestamp
+    assert s_json.candles[1].timestamp == s_sec.candles[1].timestamp
 
 
 def test_timeframe_distinguishes_1m_from_monthly_1M() -> None:
